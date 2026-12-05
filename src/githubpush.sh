@@ -245,7 +245,7 @@ while [ "$ATTEMPT" -lt "$GH_COMMIT_RETRY" ]; do
 
     # 5. 更新 main 引用；并发冲突则用最新引用重来
     REF_BODY=$(printf '{"sha":"%s"}' "$NEW_COMMIT")
-    gh_req -X PATCH -d "$REF_BODY" "$GH_API/git/ref/heads/$GH_BRANCH"
+    gh_req -X PATCH -d "$REF_BODY" "$GH_API/git/refs/heads/$GH_BRANCH"
     case "$GH_CODE" in
         200)
             COMMIT_OK=1
@@ -254,7 +254,8 @@ while [ "$ATTEMPT" -lt "$GH_COMMIT_RETRY" ]; do
             echo "[$(date '+%m-%d %H:%M:%S')]GH 并发冲突（$GH_CODE），第 $ATTEMPT/$GH_COMMIT_RETRY 次，用最新引用重试" >> "$LOG"
             sleep 2 ;;
         *)
-            echo "[$(date '+%m-%d %H:%M:%S')]GH 更新引用失败（$GH_CODE），第 $ATTEMPT/$GH_COMMIT_RETRY 次" >> "$LOG"
+            ERRMSG=$(tr -d '\n' < "$GH_RESP" 2>/dev/null | sed -n 's/.*"message"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+            echo "[$(date '+%m-%d %H:%M:%S')]GH 更新引用失败（$GH_CODE ${ERRMSG:-无错误详情}），第 $ATTEMPT/$GH_COMMIT_RETRY 次" >> "$LOG"
             sleep 3 ;;
     esac
 done
