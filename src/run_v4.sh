@@ -115,11 +115,12 @@ if [ "$BEST_PORT" -lt 1 ] || [ "$BEST_PORT" -gt 65535 ]; then BEST_PORT=443; fi
 unset _RAW_PORT
 
 # ---- 0. 锁文件：PID 存活检测（进程活着本轮退出；死锁自动接管） ----
+# 匹配用 basename（run_v4\.sh）：绝对路径与相对路径启动都认，避免误判死锁。
 LOCK="$V4DIR/.run.lock"
 if [ -f "$LOCK" ]; then
     OLD_PID=$(cat "$LOCK" 2>/dev/null)
     if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null \
-       && grep -q "cfst/run_v4.sh" "/proc/$OLD_PID/cmdline" 2>/dev/null; then
+       && grep -q "run_v4\.sh" "/proc/$OLD_PID/cmdline" 2>/dev/null; then
         exit 0   # 上一轮确实还在跑，本轮让位
     fi
     echo "[$(date '+%m-%d %H:%M:%S')] 锁残留（PID ${OLD_PID:-空} 已不存在或非本脚本），接管" >> "$LOG"

@@ -39,22 +39,26 @@ fi
 LOG_KEEP_LINES="${LOG_KEEP_LINES:-500}"
 RESULT_FILE="${RESULT_FILE:-best_ip_dianxin.txt}"
 
-# 每轮开始清空合并结果文件：v6 会重新写入（截断+头部），v4 追加自己的条目。
-# 这样两栈任意组合都只保留"本轮"的结果，不会残留上一轮的内容。
-rm -f "$DIR/$RESULT_FILE"
-
 # ---- 0.5 总调度锁（防止总流程重入；子脚本另有各自锁） ----
+# 【顺序要紧】锁检测必须先于清空结果文件：若后到的 cron 轮先删掉正在进行轮的
+# 结果文件、随后又因锁让位（exit 0），结果文件就没人重写了（12-07 14:17 实测复现）。
+# 匹配放宽为 basename：绝对路径（cron 的 sh /data/cfst/run.sh）与相对路径
+# （手工 cd /data/cfst && sh run.sh）都要能识别为同一脚本，否则相对路径会误判死锁。
 LOCK="$DIR/.master.lock"
 if [ -f "$LOCK" ]; then
     OLD_PID=$(cat "$LOCK" 2>/dev/null)
     if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null \
-       && grep -q "cfst/run.sh" "/proc/$OLD_PID/cmdline" 2>/dev/null; then
-        exit 0   # 上一轮总调度还在跑，本轮让位
+       && grep -q "run\.sh" "/proc/$OLD_PID/cmdline" 2>/dev/null; then
+        exit 0   # 上一轮总调度确实还在跑，本轮让位
     fi
     echo "[$(date '+%m-%d %H:%M:%S')]总调度锁残留（PID ${OLD_PID:-空} 已不存在或非本脚本），接管" >> "$LOG"
 fi
 echo $$ > "$LOCK"
 trap 'rm -f "$LOCK"' EXIT INT TERM
+
+# 拿到锁之后才清空合并结果文件：v6 会重新写入（截断+头部），v4 追加自己的条目。
+# 这样两栈任意组合都只保留"本轮"的结果，不会残留上一轮的内容。
+rm -f "$DIR/$RESULT_FILE"
 
 echo "[$(date '+%m-%d %H:%M:%S')]===== 总调度开始（v6 开关 $V6_ENABLE / v4 开关 $V4_ENABLE / GitHub 上传 $GH_UPLOAD_ENABLE） =====" >> "$LOG"
 
