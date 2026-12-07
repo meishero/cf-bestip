@@ -35,8 +35,8 @@
 #    【v2】速度口径改为"稳态速度" = 下载量/(总耗时-首字节耗时)，剔除握手与慢启动，
 #       修正原 speed_download 口径 15%~70% 的系统性低估
 # 5. 排序：下载速度降序，取前 TOPN → 追加到合并结果文件（config.txt 的 RESULT_FILE）
-#    行格式：ip:443#ip-443-延迟ms-速度MB/s-地区（IPv4 不带方括号）
-#    例：104.16.10.126:443#104.16.10.126-443-212ms-5.45MB/s-LAX
+#    行格式：ip:<BEST_PORT>#ip-<BEST_PORT>-延迟ms-速度MB/s-地区（IPv4 不带方括号）
+#    例（BEST_PORT=443）：104.16.10.126:443#104.16.10.126-443-212ms-5.45MB/s-LAX
 #    history/（结果归档，反哺自建学习池 + 段级学习）
 #
 # 【配置】全部参数已迁移至 /data/cfst/config.txt 统一维护
@@ -100,6 +100,18 @@ LOG_KEEP_LINES="${LOG_KEEP_LINES:-500}"
 
 LOG="$V4DIR/run.log"
 START_TS=$(date +%s)
+
+# 优选结果端口：只接受单个合法端口（纯数字、1~65535）；留空或非法一律回退 443。
+# 只影响结果文件的 "ip:端口"，不改变测速端口（测速端点固定 HTTPS 443）。
+_RAW_PORT="$BEST_PORT"
+BEST_PORT="${BEST_PORT:-443}"
+case "$BEST_PORT" in
+    ''|*[!0-9]*) BEST_PORT=443 ;;
+esac
+if [ "$BEST_PORT" -lt 1 ] || [ "$BEST_PORT" -gt 65535 ]; then BEST_PORT=443; fi
+[ "$BEST_PORT" != "$_RAW_PORT" ] && \
+    echo "[$(date '+%m-%d %H:%M:%S')] 优选端口配置（${_RAW_PORT:-空}）无效，已回退 443" >> "$LOG"
+unset _RAW_PORT
 
 # ---- 0. 锁文件：PID 存活检测（进程活着本轮退出；死锁自动接管） ----
 LOCK="$V4DIR/.run.lock"
@@ -301,7 +313,7 @@ fi
 # 1b. 自建池：最近一轮 best 的上榜 IP（延迟<SELF_LAT）直接复测。
 #     随机生成下 IP 不会跨轮重复，旧的"精确 IP 出现>=3 次"计数永远为 0（机制失效）；
 #     连续性改为"上轮赢家直接回测"——已证明的好 IP 不丢失
-#     best_*.txt 行格式：ip:443#ip-443-延迟ms-速度MB/s-地区（IPv4 无方括号）
+#     best_*.txt 行格式：ip:<BEST_PORT>#ip-<BEST_PORT>-延迟ms-速度MB/s-地区（IPv4 无方括号）
 #     用 FS="[-#]" 切分后：$2=ip、$4=延迟(ms)、$5=速度、$6=地区码
 : > "$V4DIR/.p3"
 LASTHIST=$(ls -t "$V4DIR"/history/best_*.txt 2>/dev/null | head -1)
@@ -732,13 +744,14 @@ fi
 # 两栈合并模式：v6 先写（截断+头部），本脚本（v4）追加；文件在 /data/cfst/ 根目录
 sort -rn "$RANKED" 2>/dev/null > "$RANKED.s" && mv "$RANKED.s" "$RANKED"
 
-# 行格式：ip:443#ip-443-延迟ms-速度MB/s-地区（IPv4 不带方括号）
+# 行格式：ip:<BEST_PORT>#ip-<BEST_PORT>-延迟ms-速度MB/s-地区（IPv4 不带方括号）
+# 端口取自 BEST_PORT（默认 443）；历史解析用 FS="[-#]"，端口字段不影响 $2/$4/$5/$6
 # 先写到临时文件，统计完再合并——避免追加到已有文件后把 v6 的条目当成"自己的第 1 名"
 TMPOUT="$V4DIR/.out.tmp"
 {
     head -$TOPN "$RANKED" | while read sp lat ip colo; do
         mb=$(awk -v v="$sp" 'BEGIN{printf "%.2f", v/1048576}')
-        echo "$ip:443#$ip-443-${lat}ms-${mb}MB/s-$colo"
+        echo "$ip:$BEST_PORT#$ip-$BEST_PORT-${lat}ms-${mb}MB/s-$colo"
     done
 } > "$TMPOUT"
 rm -f "$RANKED"
