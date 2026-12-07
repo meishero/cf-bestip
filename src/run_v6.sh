@@ -84,6 +84,7 @@ LAT_THREAD="$V6_LAT_THREAD"; [ -z "$LAT_THREAD" ] && LAT_THREAD=32
 DIV_SEG_MAX="$V6_DIV_SEG_MAX"; [ -z "$DIV_SEG_MAX" ] && DIV_SEG_MAX=2
 DIV_COLO_MAX="$V6_DIV_COLO_MAX"; [ -z "$DIV_COLO_MAX" ] && DIV_COLO_MAX=3
 COLO_ALLOW="$V6_COLO_ALLOW"
+COLO_BACKFILL="$V6_COLO_BACKFILL"; [ -z "$COLO_BACKFILL" ] && COLO_BACKFILL=1
 TGT_PER_IP="$V6_TGT_PER_IP"; [ -z "$TGT_PER_IP" ] && TGT_PER_IP=25
 TGT_MAX_PREFIX="$V6_TGT_MAX_PREFIX"; [ -z "$TGT_MAX_PREFIX" ] && TGT_MAX_PREFIX=16
 SPEED_PASS="$V6_SPEED_PASS"; [ -z "$SPEED_PASS" ] && SPEED_PASS=8
@@ -772,12 +773,20 @@ FASTTMP="$V6DIR/.fast.tmp"
 : > "$V6DIR/.bytes"   # 流量计数从快筛开始（含快筛 + 精测 + 重试），轮末统计后删除
 N=0
 # ---- 3a. 快筛候选（两步）----
-# ① 机场白名单：白名单内的 IP 按延迟在前、白名单外的按延迟在后（不截断，交给 ② 挑）
-# ② 段筛 + 机场筛（v5 起从"快筛→精测"前移到这里）：同一 /48 最多 DIV_SEG_MAX 条、
-#    同机场最多 DIV_COLO_MAX 条，三级放宽保证凑满 DL_TOPN——多样性决定"测谁"，不再扭曲最终排名
+# ① 机场白名单 = 硬闸门：候选拆成"白名单内"和"白名单外"两份（各自保持延迟序），
+#    只有白名单内的参与挑选；白名单外的仅当白名单内凑不满 DL_TOPN 时才按延迟补位
+# ② 段筛 + 机场筛（只在白名单内做）：同一 /48 最多 DIV_SEG_MAX 条、同机场最多 DIV_COLO_MAX 条，
+#    三级放宽（严格 → 段+1/机场+2 → 无条件）先在白名单内凑满——不会因为"某个机场被上限卡住"
+#    就把白名单外的机场放进来（2026-11-06 12:22 那轮 HKG 顶掉 MAA/BOM 的坑）
 WLSEL="$V6DIR/.fast.wl"
+REST="$V6DIR/.fast.rest"
+# 先无条件清空两份候选文件：awk 的 `print > file` 只在首次写入该文件时截断，
+# 若本轮某一类候选为 0（如白名单内一个都没有），文件会残留上一轮内容，
+# 段筛就会把上一轮的 IP 当成候选（2026-12-07 代码审查实测复现）
+: > "$WLSEL"
+: > "$REST"
 awk -F, 'NR>1 && $1 ~ /^[0-9a-f]*:/ {print $1"|"$5"|"$7}' "$V6DIR/.lat.csv" \
-    | awk -F'|' -v allow="$COLO_ALLOW" '
+    | awk -F'|' -v allow="$COLO_ALLOW" -v wf="$WLSEL" -v rf="$REST" '
     BEGIN {
         wn = 0
         if (allow != "") {
@@ -789,9 +798,9 @@ awk -F, 'NR>1 && $1 ~ /^[0-9a-f]*:/ {print $1"|"$5"|"$7}' "$V6DIR/.lat.csv" \
             }
         }
     }
-    { if (wn == 0 || toupper($3) in wl) print; else rest[++nr] = $0 }
-    END { for (i = 1; i <= nr; i++) print rest[i] }
-    ' > "$WLSEL"
+    { if (wn == 0 || toupper($3) in wl) print > wf; else print > rf }
+    END { close(wf); close(rf) }
+    '
 
 FAST_SEL="$V6DIR/.fast.sel"
 awk -F"|" -v sm="$DIV_SEG_MAX" -v cm="$DIV_COLO_MAX" -v tn="$DL_TOPN" '
@@ -820,11 +829,21 @@ END {
         if (!(i in taken)) { print r[i]; picked++ }
 }
     ' "$WLSEL" > "$FAST_SEL" 2>/dev/null
-rm -f "$WLSEL"
+PICKED=$(grep -c . "$FAST_SEL" 2>/dev/null); [ -z "$PICKED" ] && PICKED=0
+
+# 白名单内凑不满时才补位（COLO_BACKFILL=0 则不补，宁缺毋滥）
+FB=0
+if [ "$PICKED" -lt "$DL_TOPN" ] && [ "$COLO_BACKFILL" != "0" ]; then
+    NEED=$((DL_TOPN - PICKED))
+    head -n "$NEED" "$REST" 2>/dev/null >> "$FAST_SEL"
+    NOW=$(grep -c . "$FAST_SEL" 2>/dev/null); [ -z "$NOW" ] && NOW=0
+    FB=$((NOW - PICKED))
+fi
+rm -f "$WLSEL" "$REST"
 COLOSEL=$(cut -d'|' -f3 "$FAST_SEL" 2>/dev/null | sort | uniq -c | awk '{printf "%s×%s ", $2, $1}')
 [ -z "$COLOSEL" ] && COLOSEL="（无）"
 SEGSEL=$(cut -d'|' -f1 "$FAST_SEL" 2>/dev/null | cut -d: -f1-3 | sort -u | grep -c .)
-echo "[$(date '+%m-%d %H:%M:%S')]快筛候选 $DL_TOPN 个（白名单：${COLO_ALLOW:-不限}；段≤$DIV_SEG_MAX、同机场≤$DIV_COLO_MAX；实际 ${SEGSEL} 个 /48）：${COLOSEL}" >> "$LOG"
+echo "[$(date '+%m-%d %H:%M:%S')]快筛候选 $((PICKED + FB)) 个（白名单：${COLO_ALLOW:-不限}；段≤$DIV_SEG_MAX、同机场≤$DIV_COLO_MAX；实际 ${SEGSEL} 个 /48；白名单外补位 ${FB} 个）：${COLOSEL}" >> "$LOG"
 for entry in $(cat "$FAST_SEL" 2>/dev/null | grep .); do
     N=$((N + 1))
     ip="${entry%%|*}"; rest="${entry#*|}"; lat="${rest%%|*}"; colo="${rest##*|}"
