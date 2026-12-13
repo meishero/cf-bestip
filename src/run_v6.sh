@@ -3,7 +3,9 @@
 # CloudflareSpeedTest IPv6 定时测速 + 优选脚本 v6（2026-11-03）
 #
 # 【池子构成】自建学习池 + baipiao.eu.org 细分 /48 段（每轮 20 条，每条展开 200 个段内随机 IP）
-#   段源（V6url.txt）支持订阅 URL 与本地直写 CIDR 段/纯 IP 混写（每行一个，# 为注释）
+#   段源（V6url.txt）每行支持：订阅 URL / CIDR 段 / 纯 IPv6 / [IPv6]:端口；订阅内容同样支持这三类
+#   端口规则：CIDR 与纯 IPv6 用 BEST_PORT；显式 [IPv6]:端口 用该端口（IPv6 显式端口必须带方括号）
+#   显式 IP+端口 全量入池（不参与 IP_PICK 抽样），结果文件写实际测速端口
 #   - 前缀级自学习（滑动窗口）：最近 LEARN_WINDOW 份历史 best 的 IP 按 /48 前缀计数，
 #     反复产出好 IP 的优质段强制入池（利用），过时段自动滑出紧跟 CF 变化；其余名额随机抽（探索），
 #     且避开最近已探索段扩大覆盖；最近一轮上榜 IP 直接复测（连续性保障，驱动 /64 定向生成）
@@ -33,8 +35,8 @@
 #    【v2】速度口径改为"稳态速度" = 下载量/(总耗时-首字节耗时)，剔除握手与慢启动，
 #       修正原 speed_download 口径 15%~70% 的系统性低估
 # 5. 排序：下载速度降序，取前 TOPN → 合并结果文件（config.txt 的 RESULT_FILE，位于 /data/cfst/ 根目录）
-#    行格式：[ip]:<BEST_PORT>#ip-<BEST_PORT>-延迟ms-速度MB/s-地区
-#    例（BEST_PORT=443）：[2606:4700:57:641:561f:36e8:765e:ad62]:443#2606:4700:57:641:561f:36e8:765e:ad62-443-137ms-5.45MB/s-HK
+#    行格式：[ip]:<实际测速端口>#ip-<端口>-延迟ms-速度MB/s-地区
+#    例：[2606:4700:57:641:561f:36e8:765e:ad62]:2053#2606:4700:57:641:561f:36e8:765e:ad62-2053-137ms-5.45MB/s-HK
 #    history/（结果归档，反哺自建学习池 + 段级学习）
 # 6. 结果只写本地：合并结果文件（v6 先写并截断）+ history/ 归档（只含 v6 条目）
 #    GitHub 上传统一由总调度 run.sh 在 v6/v4 都完成后执行（上传名 = RESULT_FILE）
@@ -103,8 +105,9 @@ LOG_KEEP_LINES="${LOG_KEEP_LINES:-500}"
 LOG="$V6DIR/run.log"
 START_TS=$(date +%s)
 
-# 优选结果端口：只接受单个合法端口（纯数字、1~65535）；留空或非法一律回退 443。
-# 只影响结果文件的 "[ip]:端口"，不改变测速端口（测速端点固定 HTTPS 443）。
+# 默认测速端口：只接受单个合法端口（纯数字、1~65535）；留空或非法一律回退 443。
+# 用于所有"未显式指定端口"的条目（CIDR 段、段内展开 IP、纯 IPv6、订阅里的纯 IP）。
+# 显式写 [IPv6]:端口 的条目按各自端口测速；结果文件写实际测速端口。
 _RAW_PORT="$BEST_PORT"
 BEST_PORT="${BEST_PORT:-443}"
 case "$BEST_PORT" in
@@ -177,14 +180,17 @@ wait_429_clear() {
 #   原实现会把超时 IP 记 0 分写进榜单（历史上有 4 条 0.00MB/s 上榜）。
 # 成功输出速度（B/s），重试超限输出空串；累计下载字节数写 .bytes 供轮末统计流量。
 dl_once() {
-    DU="$1"; DIP="$2"
-    DH=$(echo "$DU" | sed -E 's|^https?://([^/]+)/.*|\1|')
+    DU="$1"; DIP="$2"; DPORT="${3:-$BEST_PORT}"
+    DH=$(echo "$DU" | sed -E 's|^https?://([^/]+)/.*|\1|' | sed -E 's|:[0-9]+$||')
+    # URL 必须显式带端口，否则 curl 会连默认 443、--resolve 不生效
+    DURL=$(echo "$DU" | sed -E "s|^https?://[^/]+/|https://$DH:$DPORT/|")
     TRY=0
     while :; do
         RESP=$(curl -k -6 -o /dev/null -s \
                -w "%{http_code} %{size_download} %{time_starttransfer} %{time_total}" \
                --connect-timeout "$DL_CONNECT_TIMEOUT" --max-time $DL_MAXTIME \
-               --resolve "$DH:443:[$DIP]" "$DU" 2>/dev/null)
+               -H "Host: $DH" \
+               --resolve "$DH:$DPORT:[$DIP]" "$DURL" 2>/dev/null)
         CODE=${RESP%% *}; REST1=${RESP#* }
         SIZE=${REST1%% *}; REST2=${REST1#* }
         TTFB=${REST2%% *}; TOT=${REST2##* }
@@ -224,49 +230,101 @@ dl_once() {
     done
 }
 
+# ---- 按端口分组的 cfst HTTPing 延迟测速 ----------------------------------
+# cfst 的 -tp 是"全局单端口"，同一个池里无法给不同 IP 指定不同端口。
+# 因此按 pool.ports 的端口分组：每组生成独立地址列表、以 -tp 该端口调用 cfst，
+# 再把各组 CSV 合并，并在每行末尾追加一列"测速端口"，让端口随数据流一路传到结果文件。
+# $1=地址→端口映射  $2=-t 次数  $3=-tl 上限  $4=-tlr（空=不传）  $5=合并 CSV  $6=日志
+lat_scan() {
+    PP="$1"; TRYS="$2"; TL="$3"; TLR="$4"; OUTCSV="$5"; CLOG="$6"
+    echo "IP 地址,已发送,已接收,丢包率,平均延迟,下载速度(MB/s),地区码,测速端口" > "$OUTCSV"
+    GRP_OK=1
+    for GRP_P in $(awk '{print $2}' "$PP" | sort -un); do
+        awk -v p="$GRP_P" '$2==p{print $1}' "$PP" > "$V6DIR/.grp.ips"
+        [ -s "$V6DIR/.grp.ips" ] || continue
+        rm -f "$V6DIR/.grp.csv"
+        if [ -n "$TLR" ]; then
+            "$DIR/cfst" -f "$V6DIR/.grp.ips" -httping -tp "$GRP_P" -n "$LAT_THREAD" -t "$TRYS" -dd -p 0 \
+                -url "$LAT_URL" -httping-code 204 -tl "$TL" -tlr "$TLR" -o "$V6DIR/.grp.csv" \
+                >> "$CLOG" 2>&1
+        else
+            "$DIR/cfst" -f "$V6DIR/.grp.ips" -httping -tp "$GRP_P" -n "$LAT_THREAD" -t "$TRYS" -dd -p 0 \
+                -url "$LAT_URL" -httping-code 204 -tl "$TL" -o "$V6DIR/.grp.csv" \
+                >> "$CLOG" 2>&1
+        fi
+        awk -F, -v p="$GRP_P" 'NR>1 && $1 ~ /^[0-9a-f]*:/ {print $0","p}' "$V6DIR/.grp.csv" >> "$OUTCSV" 2>/dev/null
+        [ -s "$V6DIR/.grp.csv" ] && GRP_OK=0
+        rm -f "$V6DIR/.grp.csv" "$V6DIR/.grp.ips"
+    done
+    return $GRP_OK
+}
+
 echo "[$(date '+%m-%d %H:%M:%S')]===== 开始 IPv6 测速（v6：段级学习/两阶段下载/Top10） =====" >> "$LOG"
 
 # ---- 1. 构建测速池 pool.txt = 自建池 + 学习段 + 随机段 ----
 SEGCNT=0; PICKED=0; LEARNED=0; SCNT=0; LOCALCNT=0
-# 1a. 段源处理：按 $DIR/V6url.txt 逐行处理（# 与空行忽略），支持两类行：
-#     - 本地直写：CIDR 段（如 2400:cb00:bbd1::/48）直接进段池；纯 IPv6 行直接进外部 IP 池
-#     - 订阅地址（http/https）：curl 拉取后逐行自动分流：CIDR 段 → 段池；纯 IPv6 行 → 外部 IP 池
-#     某个源失败/为空自动跳过；全部失败时仅剩自建池兜底
-: > "$V6DIR/.seg.all"; : > "$V6DIR/.seg.local"; : > "$V6DIR/.ips.all"; rm -f "$V6DIR/.fetch.ok"
+# 1a. 段源处理：V6url.txt 每行可以是 订阅 URL / CIDR 段 / 纯 IPv6 / [IPv6]:端口；
+#     订阅拉回来的内容同样按这三类分流（支持 [IPv6]:端口#备注）
+#     端口规则：CIDR 与纯 IPv6 → BEST_PORT；[IPv6]:端口 → 该显式端口
+#     注意：IPv6 地址本身含冒号，显式端口必须用方括号（RFC 3986），否则一律按裸 IPv6 处理
+: > "$V6DIR/.seg.all"; : > "$V6DIR/.seg.local"; : > "$V6DIR/.ips.all"
+: > "$V6DIR/.ips.explicit"; : > "$V6DIR/.local.raw"; : > "$V6DIR/.sub.raw"
+rm -f "$V6DIR/.fetch.ok"
 if [ -f "$DIR/V6url.txt" ]; then
     grep -vE '^[[:space:]]*#|^[[:space:]]*$' "$DIR/V6url.txt" | while read SU; do
         [ -n "$SU" ] || continue
-        # 本地直写行：CIDR 段 / 纯 IP 直接入池（不走网络，不受源拉取失败影响）
-        if echo "$SU" | grep -qE '^[0-9a-fA-F:]+:/[0-9]+$'; then
-            echo "$SU" >> "$V6DIR/.seg.local"
-            continue
-        fi
-        if echo "$SU" | grep -qE '^[0-9a-fA-F:]+$' && echo "$SU" | grep -q ':' \
-           && ! echo "$SU" | grep -qE '^:+$'; then
-            echo "$SU" >> "$V6DIR/.ips.all"
-            continue
-        fi
-        # 订阅地址：拉取（失败重试 SRC_RETRY 次，仍失败记日志跳过）
-        r=0
-        while [ "$r" -le "$SRC_RETRY" ]; do
-            curl -s -k --connect-timeout "$SRC_CONNECT_TIMEOUT" --max-time "$SRC_FETCH_TIMEOUT" "$SU" > "$V6DIR/.fetch.raw" 2>/dev/null
-            [ -s "$V6DIR/.fetch.raw" ] && break
-            r=$((r + 1))
-            [ "$r" -le "$SRC_RETRY" ] && sleep 2
-        done
-        if [ ! -s "$V6DIR/.fetch.raw" ]; then
-            echo "[$(date '+%m-%d %H:%M:%S')]  订阅源拉取失败（重试 $SRC_RETRY 次后仍空）：$SU" >> "$LOG"
-            continue
-        fi
-        touch "$V6DIR/.fetch.ok"
-        # 段通道：CIDR 行
-        grep -E '^[0-9a-fA-F:]+:/[0-9]+$' "$V6DIR/.fetch.raw" >> "$V6DIR/.seg.all" 2>/dev/null
-        # IP 通道：纯 IPv6 行（不含 / 的 hex+冒号串，排除纯冒号）
-        grep -E '^[0-9a-fA-F:]+$' "$V6DIR/.fetch.raw" 2>/dev/null \
-            | grep ':' | grep -vE '^:+$' >> "$V6DIR/.ips.all"
+        case "$SU" in
+            http://*|https://*)
+                r=0
+                while [ "$r" -le "$SRC_RETRY" ]; do
+                    curl -s -k --connect-timeout "$SRC_CONNECT_TIMEOUT" --max-time "$SRC_FETCH_TIMEOUT" "$SU" > "$V6DIR/.fetch.raw" 2>/dev/null
+                    [ -s "$V6DIR/.fetch.raw" ] && break
+                    r=$((r + 1))
+                    [ "$r" -le "$SRC_RETRY" ] && sleep 2
+                done
+                if [ -s "$V6DIR/.fetch.raw" ]; then
+                    cat "$V6DIR/.fetch.raw" >> "$V6DIR/.sub.raw"
+                    touch "$V6DIR/.fetch.ok"
+                else
+                    echo "[$(date '+%m-%d %H:%M:%S')]  订阅源拉取失败（重试 $SRC_RETRY 次后仍空）：$SU" >> "$LOG"
+                fi
+                rm -f "$V6DIR/.fetch.raw"
+                ;;
+            *)
+                echo "$SU" >> "$V6DIR/.local.raw"
+                ;;
+        esac
     done
-    rm -f "$V6DIR/.fetch.raw"
 fi
+# 统一分类：$1=输入文件 $2=CIDR 输出 $3=纯 IPv6 输出 $4=显式 [IPv6]:端口 输出
+classify_v6() {
+    awk -v segf="$2" -v ipf="$3" -v ppf="$4" -v def="$BEST_PORT" '
+    {
+        line = $0
+        sub(/\r$/, "", line)
+        gsub(/^[ \t]+/, "", line); gsub(/[ \t]+$/, "", line)
+        if (line == "" || substr(line, 1, 1) == "#") next
+        if (line ~ /^\[[0-9a-fA-F:]+\]:[0-9]+#/)
+            sub(/#.*$/, "", line)
+        if (line ~ /^[0-9a-fA-F:]+\/[0-9]+$/) { print line >> segf; next }
+        if (line ~ /^\[[0-9a-fA-F:]+\]:[0-9]+$/) {
+            ip = line; sub(/^\[/, "", ip); sub(/\]:[0-9]+$/, "", ip)
+            q = line; sub(/^.*\]:/, "", q); p = q + 0
+            if (p < 1 || p > 65535) p = def
+            print ip, p >> ppf; next
+        }
+        if (line ~ /^[0-9a-fA-F:]+$/ && index(line, ":") > 0 && line !~ /^:+$/) {
+            print line >> ipf; next
+        }
+    }
+    END { close(segf); close(ipf); close(ppf) }
+    ' "$1"
+}
+classify_v6 "$V6DIR/.local.raw" "$V6DIR/.seg.local" "$V6DIR/.ips.all" "$V6DIR/.ips.explicit"
+if [ -s "$V6DIR/.sub.raw" ]; then
+    classify_v6 "$V6DIR/.sub.raw" "$V6DIR/.seg.all" "$V6DIR/.ips.all" "$V6DIR/.ips.explicit"
+fi
+rm -f "$V6DIR/.local.raw" "$V6DIR/.sub.raw" "$V6DIR/.fetch.raw"
 # 1a-2. 段归一化：以 /48 为基准
 #   - 细于 /48（/52 /56 /64 等）：原样保留（覆盖 IP 少，cfst 段内随机取样自然变少）
 #   - 粗于 /48 且 ≥ /44（/44 /45 /46 /47）：展开为对应的 /48 行（最多 16 条），与其他源自然去重
@@ -334,9 +392,10 @@ if [ -s "$V6DIR/.seg.local" ]; then
 fi
 # 1a-3. 段源缓存兜底：订阅源全部失败时，用上次成功拉取的缓存兜底，保持探索面稳定
 #       （订阅源成功则更新缓存 .seg.cache；失败且缓存存在则合并缓存段入池）
-if [ -f "$V6DIR/.fetch.ok" ]; then
+# 只有本轮确实解析出 CIDR 段才刷新缓存，避免订阅全是 IP / IP:端口 时用空段列表覆盖缓存
+if [ -f "$V6DIR/.fetch.ok" ] && [ -s "$V6DIR/.seg.all" ]; then
     cp "$V6DIR/.seg.all" "$V6DIR/.seg.cache" 2>/dev/null
-elif [ -s "$V6DIR/.seg.cache" ]; then
+elif [ ! -f "$V6DIR/.fetch.ok" ] && [ -s "$V6DIR/.seg.cache" ]; then
     cat "$V6DIR/.seg.all" "$V6DIR/.seg.cache" 2>/dev/null | sort -u > "$V6DIR/.seg.all.u"
     mv "$V6DIR/.seg.all.u" "$V6DIR/.seg.all"
     echo "[$(date '+%m-%d %H:%M:%S')]  订阅源拉取失败，已用段源缓存兜底（缓存段并入池）" >> "$LOG"
@@ -345,7 +404,7 @@ fi
 # 1b. 自建池：最近一轮 best 的上榜 IP（延迟<SELF_LAT）直接复测。
 #     随机生成下 IP 不会跨轮重复，旧的"精确 IP 出现>=3 次"计数永远为 0（机制失效）；
 #     连续性改为"上轮赢家直接回测"——已证明的好 IP 不丢失，同时驱动 1b-2 定向生成
-#     best_*.txt 行格式：[ip]:<BEST_PORT>#ip-<BEST_PORT>-延迟ms-速度MB/s-地区
+#     best_*.txt 行格式：[ip]:<实际端口>#ip-<端口>-延迟ms-速度MB/s-地区
 #     用 FS="[][#-]" 切分后：$2=ip、$6=延迟(ms)、$7=速度、$8=地区码
 : > "$V6DIR/.p3"
 LASTHIST=$(ls -t "$V6DIR"/history/best_*.txt 2>/dev/null | head -1)
@@ -362,6 +421,12 @@ awk -F'[][#-]' -v slat="$SELF_LAT" \
 #       WIN_FILES 供 1b-1 / 1b-2 共用（学习段统计与精确 IP 复测都只看窗口内历史）
 : > "$V6DIR/.seg.learn.raw"
 WIN_FILES=$(ls -t "$V6DIR"/history/best_*.txt 2>/dev/null | head -n "$LEARN_WINDOW")
+# 历史 best 里记的是"当时实际测速的端口"，回读用于自建池/学习复测的端口连续性
+: > "$V6DIR/.hist.ports"
+[ -n "$WIN_FILES" ] && \
+awk -F'[][#-]' '{ ip=$2; p=$5; if (ip ~ /^[0-9a-f]*:/ && p ~ /^[0-9]+$/ && p+0>0 && p+0<65536) print ip, p }' \
+    $WIN_FILES 2>/dev/null \
+    | awk '{ m[$1]=$2 } END { for (i in m) print i, m[i] }' > "$V6DIR/.hist.ports"
 [ -n "$WIN_FILES" ] && \
 awk -F'[][#-]' -v smin="$SELF_MIN" -v slat="$SELF_LAT" '
 function k48(ip,   p,nl,nr,L,R) {
@@ -664,21 +729,37 @@ if [ "$IP_PICK" -gt 0 ] && [ -s "$V6DIR/.ips.all" ]; then
     IPCNT=$(grep -c . "$V6DIR/.ips.pick" 2>/dev/null); [ -z "$IPCNT" ] && IPCNT=0
     rm -f "$V6DIR/.ips.u"
 fi
+# 1e-2. 显式 [IPv6]:端口 全量入池（不抽样）：用户明确指定的 IP+端口组合必须被测
+EXPLCNT=0
+: > "$V6DIR/.ips.exp"
+if [ -s "$V6DIR/.ips.explicit" ]; then
+    awk '{print $1}' "$V6DIR/.ips.explicit" | sort -u > "$V6DIR/.ips.exp"
+    EXPLCNT=$(grep -c . "$V6DIR/.ips.exp" 2>/dev/null); [ -z "$EXPLCNT" ] && EXPLCNT=0
+fi
 # 池组装：段展开生效时 pool = 展开随机 IP + 自建池 + 外部 IP（全部裸 IP，量精确可控）；
 # 展开关闭（IPS_PER_SEG=0）或失败时回退旧行为：段 CIDR 原样交给 cfst 随机游走
 if [ $((EXPCNT + LEXPCNT)) -gt 0 ]; then
-    cat "$V6DIR/.seg.exp" "$V6DIR/.seg.exp.local" "$V6DIR/.learn.ips" "$V6DIR/.p3.tgt" "$V6DIR/.p3" "$V6DIR/.ips.pick" 2>/dev/null \
+    cat "$V6DIR/.seg.exp" "$V6DIR/.seg.exp.local" "$V6DIR/.learn.ips" "$V6DIR/.p3.tgt" "$V6DIR/.p3" "$V6DIR/.ips.pick" "$V6DIR/.ips.exp" 2>/dev/null \
         | grep -E '^([0-9a-fA-F:]+:[0-9a-fA-F]*|[0-9a-fA-F:]+:/[0-9]+)$' \
         | sort -u > "$V6DIR/pool.txt"
 else
-    cat "$V6DIR/.learn.ips" "$V6DIR/.p3.tgt" "$V6DIR/.seg.keep" "$V6DIR/.seg.pick" "$V6DIR/.seg.local.norm" "$V6DIR/.p3" "$V6DIR/.ips.pick" 2>/dev/null \
+    cat "$V6DIR/.learn.ips" "$V6DIR/.p3.tgt" "$V6DIR/.seg.keep" "$V6DIR/.seg.pick" "$V6DIR/.seg.local.norm" "$V6DIR/.p3" "$V6DIR/.ips.pick" "$V6DIR/.ips.exp" 2>/dev/null \
         | grep -E '^([0-9a-fA-F:]+:[0-9a-fA-F]*|[0-9a-fA-F:]+:/[0-9]+)$' \
         | sort -u > "$V6DIR/pool.txt"
 fi
 PCNT=$(grep -c . "$V6DIR/pool.txt" 2>/dev/null)
 [ -z "$PCNT" ] && PCNT=0
-echo "[$(date '+%m-%d %H:%M:%S')]池构建：订阅段池 $SEGCNT 条 ｜ 学习段 $LEARNED 段（历史，独立于订阅）+ 随机段 $PICKED 段 = $SEGTOTAL 段 ｜ 本地优选段 $LOCALCNT 段 → 展开 $EXPCNT 个段内随机 IP + 本地段展开 $LEXPCNT 个 + 学习复测 $LIPCNT 个 + 定向 $TGCNT 个 + 自建池 $SCNT 条 + 外部IP $IPCNT 条 → pool.txt 共 $PCNT 行" >> "$LOG"
-rm -f "$V6DIR/.seg.all" "$V6DIR/.seg.local" "$V6DIR/.seg.local.norm" "$V6DIR/.seg.learn" "$V6DIR/.seg.keep" "$V6DIR/.seg.rest" "$V6DIR/.seg.rest0" "$V6DIR/.seg.pick" "$V6DIR/.seg.exp" "$V6DIR/.seg.exp.local" "$V6DIR/.learn.ips" "$V6DIR/.p3" "$V6DIR/.p3.tgt" "$V6DIR/.seg.keyed" "$V6DIR/.ips.all" "$V6DIR/.ips.pick"
+# 端口映射：默认端口打底 → 历史端口 → 显式端口（后写覆盖，显式优先）
+: > "$V6DIR/.ports.raw"
+awk -v p="$BEST_PORT" '{ print $0, p }' "$V6DIR/pool.txt" >> "$V6DIR/.ports.raw"
+[ -s "$V6DIR/.hist.ports" ] && cat "$V6DIR/.hist.ports" >> "$V6DIR/.ports.raw"
+[ -s "$V6DIR/.ips.explicit" ] && cat "$V6DIR/.ips.explicit" >> "$V6DIR/.ports.raw"
+awk '{ m[$1]=$2 } END { for (i in m) print i, m[i] }' "$V6DIR/.ports.raw" | sort > "$V6DIR/pool.ports"
+PGRPS=$(awk '{print $2}' "$V6DIR/pool.ports" | sort -u | grep -c .)
+[ -z "$PGRPS" ] && PGRPS=0
+PGRP_DIST=$(awk '{print $2}' "$V6DIR/pool.ports" | sort | uniq -c | awk '{printf "%s:%s条 ", $2, $1}')
+echo "[$(date '+%m-%d %H:%M:%S')]池构建：订阅段池 $SEGCNT 条 ｜ 学习段 $LEARNED 段（历史，独立于订阅）+ 随机段 $PICKED 段 = $SEGTOTAL 段 ｜ 本地优选段 $LOCALCNT 段 → 展开 $EXPCNT 个段内随机 IP + 本地段展开 $LEXPCNT 个 + 学习复测 $LIPCNT 个 + 定向 $TGCNT 个 + 自建池 $SCNT 条 + 外部IP $IPCNT 条 + 显式端口IP $EXPLCNT 条 → pool.txt 共 $PCNT 行 ｜ 端口组 $PGRPS 个（默认 $BEST_PORT）：$PGRP_DIST" >> "$LOG"
+rm -f "$V6DIR/.seg.all" "$V6DIR/.seg.local" "$V6DIR/.seg.local.norm" "$V6DIR/.seg.learn" "$V6DIR/.seg.keep" "$V6DIR/.seg.rest" "$V6DIR/.seg.rest0" "$V6DIR/.seg.pick" "$V6DIR/.seg.exp" "$V6DIR/.seg.exp.local" "$V6DIR/.learn.ips" "$V6DIR/.p3" "$V6DIR/.p3.tgt" "$V6DIR/.seg.keyed" "$V6DIR/.ips.all" "$V6DIR/.ips.pick" "$V6DIR/.ips.exp" "$V6DIR/.ports.raw"
 
 if [ "$PCNT" -eq 0 ]; then
     echo "[$(date '+%m-%d %H:%M:%S')]池为空（细分段源失效且无历史），本轮退出，$RESULT_FILE 保留上次值" >> "$LOG"
@@ -704,11 +785,10 @@ OOMHIT=0
 while :; do
     ROUND=$((ROUND + 1))
     sync 2>/dev/null; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null
-    rm -f "$V6DIR/.lat.csv" "$V6DIR/.lat1.csv" "$V6DIR/.lat1.ips"
-    # 第一段：粗糙延迟筛（t=1，只为缩小第二段样本量）
-    "$DIR/cfst" -f "$V6DIR/pool.txt" -httping -n "$LAT_THREAD" -t "$LAT_TIMEOUT" -dd -p 0 \
-        -url "$LAT_URL" -httping-code 204 -tl "$PASS1_LAT" -o "$V6DIR/.lat1.csv" \
-        > "$V6DIR/cfst_run.log" 2>&1
+    rm -f "$V6DIR/.lat.csv" "$V6DIR/.lat1.csv" "$V6DIR/.lat1.ports"
+    : > "$V6DIR/cfst_run.log"
+    # 第一段：按端口分组粗筛（组内 -tp 该端口；合并 CSV 末列记录端口）
+    lat_scan "$V6DIR/pool.ports" "$LAT_TIMEOUT" "$PASS1_LAT" "" "$V6DIR/.lat1.csv" "$V6DIR/cfst_run.log"
     RC=$?
     # 启动期 OOM：Go runtime 拿不到堆内存时二进制会立刻带栈退出，此时轮转 30 次毫无意义
     if [ "$RC" -ne 0 ] && grep -q "out of memory" "$V6DIR/cfst_run.log" 2>/dev/null; then
@@ -724,13 +804,11 @@ while :; do
         sleep 10
         continue
     fi
-    awk -F, 'NR>1 && $1 ~ /^[0-9a-f]*:/ {print $1}' "$V6DIR/.lat1.csv" 2>/dev/null > "$V6DIR/.lat1.ips"
-    P1CNT=$(grep -c . "$V6DIR/.lat1.ips" 2>/dev/null); [ -z "$P1CNT" ] && P1CNT=0
+    awk -F, 'NR>1 && $1 ~ /^[0-9a-f]*:/ {print $1" "$NF}' "$V6DIR/.lat1.csv" 2>/dev/null > "$V6DIR/.lat1.ports"
+    P1CNT=$(grep -c . "$V6DIR/.lat1.ports" 2>/dev/null); [ -z "$P1CNT" ] && P1CNT=0
     # 第二段：幸存者复测（t=LAT_TRYS 次取平均 + 丢包上限 LAT_LOSS）
     if [ "$RC" -eq 0 ] && [ "$P1CNT" -gt 0 ]; then
-        "$DIR/cfst" -f "$V6DIR/.lat1.ips" -httping -n "$LAT_THREAD" -t "$LAT_TRYS" -dd -p 0 \
-            -url "$LAT_URL" -httping-code 204 -tl "$SELF_LAT" -tlr "$LAT_LOSS" -o "$V6DIR/.lat.csv" \
-            >> "$V6DIR/cfst_run.log" 2>&1
+        lat_scan "$V6DIR/.lat1.ports" "$LAT_TRYS" "$SELF_LAT" "$LAT_LOSS" "$V6DIR/.lat.csv" "$V6DIR/cfst_run.log"
         RC=$?
     fi
     CNT=$(awk -F, 'NR>1 && $1 ~ /^[0-9a-f]*:/ {n++} END{print n+0}' "$V6DIR/.lat.csv" 2>/dev/null)
@@ -758,7 +836,7 @@ while :; do
     echo "[$(date '+%m-%d %H:%M:%S')]端点未被限流，开始第 $((ROUND + 1)) 轮重扫" >> "$LOG"
 done
 echo "[$(date '+%m-%d %H:%M:%S')]延迟测速完成（第 $ROUND 轮，两段式 t=1→t=$LAT_TRYS、丢包≤$LAT_LOSS）：粗筛幸存 $P1CNT 个 → 精测延迟 $CNT 个候选（<$SELF_LAT ms），取前 $DL_TOPN 名进入快筛" >> "$LOG"
-rm -f "$V6DIR/.lat1.csv" "$V6DIR/.lat1.ips"
+rm -f "$V6DIR/.lat1.csv" "$V6DIR/.lat1.ports"
 # cfst 的进度条用 \r 覆写、没有换行，两段式会让 cfst_run.log 涨到 ~100KB/轮；
 # 这里只保留最后 20KB（含第二段结果表尾部），减少 UBI 闪存写入（日志仍留在 /data，重启不丢）
 tail -c 20000 "$V6DIR/cfst_run.log" > "$V6DIR/.c.tmp" 2>/dev/null && mv "$V6DIR/.c.tmp" "$V6DIR/cfst_run.log"
@@ -786,7 +864,7 @@ REST="$V6DIR/.fast.rest"
 # 段筛就会把上一轮的 IP 当成候选（2026-12-07 代码审查实测复现）
 : > "$WLSEL"
 : > "$REST"
-awk -F, 'NR>1 && $1 ~ /^[0-9a-f]*:/ {print $1"|"$5"|"$7}' "$V6DIR/.lat.csv" \
+awk -F, 'NR>1 && $1 ~ /^[0-9a-f]*:/ {print $1"|"$5"|"$7"|"$NF}' "$V6DIR/.lat.csv" \
     | awk -F'|' -v allow="$COLO_ALLOW" -v wf="$WLSEL" -v rf="$REST" '
     BEGIN {
         wn = 0
@@ -847,8 +925,9 @@ SEGSEL=$(cut -d'|' -f1 "$FAST_SEL" 2>/dev/null | cut -d: -f1-3 | sort -u | grep 
 echo "[$(date '+%m-%d %H:%M:%S')]快筛候选 $((PICKED + FB)) 个（白名单：${COLO_ALLOW:-不限}；段≤$DIV_SEG_MAX、同机场≤$DIV_COLO_MAX；实际 ${SEGSEL} 个 /48；白名单外补位 ${FB} 个）：${COLOSEL}" >> "$LOG"
 for entry in $(cat "$FAST_SEL" 2>/dev/null | grep .); do
     N=$((N + 1))
-    ip="${entry%%|*}"; rest="${entry#*|}"; lat="${rest%%|*}"; colo="${rest##*|}"
-    S1=$(dl_once "$FAST_URL" "$ip")
+    ip="${entry%%|*}"; rest="${entry#*|}"; lat="${rest%%|*}"; rest2="${rest#*|}"
+    colo="${rest2%%|*}"; port="${rest2##*|}"
+    S1=$(dl_once "$FAST_URL" "$ip" "$port")
     if [ -z "$S1" ]; then
         echo "[$(date '+%m-%d %H:%M:%S')]   快筛 [$N/$DL_TOPN] $ip：下载失败（延迟 ${lat}ms ${colo}），剔除" >> "$LOG"
         continue
@@ -857,7 +936,7 @@ for entry in $(cat "$FAST_SEL" 2>/dev/null | grep .); do
     MB=$(awk -v v="$S1I" 'BEGIN{printf "%.2f", v/1048576}')
     echo "[$(date '+%m-%d %H:%M:%S')]   快筛 [$N/$DL_TOPN] $ip：${MB} MB/s（延迟 ${lat}ms ${colo}）" >> "$LOG"
     # 竖线连接为单个 token（busybox 的 for/命令替换按空白分词，字段内不能有空格）
-    echo "$S1I|$lat|$ip|$colo" >> "$FASTTMP"
+    echo "$S1I|$lat|$ip|$colo|$port" >> "$FASTTMP"
 done
 rm -f "$V6DIR/.lat.csv" "$FAST_SEL"
 FCNT=$(grep -c . "$FASTTMP" 2>/dev/null); [ -z "$FCNT" ] && FCNT=0
@@ -887,9 +966,9 @@ if [ "$PICK_MODE" = "speed" ]; then
 else
     # 注意：本机 busybox v1.25 的 sort 不支持 -k 键（实测 -k2,2n 静默无效、顺序不变），
     # 这里把延迟换到第 1 字段，用 sort -n 按整行首个数字排序，再换回来。
-    awk -F'|' '{print $2"|"$1"|"$3"|"$4}' "$FASTTMP.pass" 2>/dev/null \
+    awk -F'|' '{print $2"|"$1"|"$3"|"$4"|"$5}' "$FASTTMP.pass" 2>/dev/null \
         | sort -t"|" -n \
-        | awk -F'|' '{print $2"|"$1"|"$3"|"$4}' > "$FASTTMP.s" 2>/dev/null
+        | awk -F'|' '{print $2"|"$1"|"$3"|"$4"|"$5}' > "$FASTTMP.s" 2>/dev/null
 fi
 mv "$FASTTMP.s" "$FASTTMP" 2>/dev/null; rm -f "$FASTTMP.pass"
 echo "[$(date '+%m-%d %H:%M:%S')]快筛淘汰：$FCNT 个有效样本，中位数 $(awk -v v="$MED" 'BEGIN{printf "%.2f", v/1048576}') MB/s，门槛 $(awk -v v="$FLOOR" 'BEGIN{printf "%.2f", v/1048576}') MB/s → 幸存 $KCNT 个，按 ${PICK_MODE} 定序" >> "$LOG"
@@ -909,12 +988,12 @@ RANKED="$V6DIR/.ranked.tmp"
 M=0
 for entry in $(cat "$FSEL" | grep .); do
     M=$((M + 1))
-    rest="${entry#*|}"; lat="${rest%%|*}"; rest2="${rest#*|}"
-    ip="${rest2%%|*}"; colo="${rest2##*|}"
+    rest="${entry#*|}"; lat="${rest%%|*}"; rest2="${rest#*|}"; rest3="${rest2#*|}"
+    ip="${rest2%%|*}"; colo="${rest3%%|*}"; port="${rest3##*|}"
     SUM=0; NS=0; FAILNOTE=""
     RUN=1
     while [ "$RUN" -le "$DL_RUNS" ]; do
-        S=$(dl_once "$DL_URL" "$ip")
+        S=$(dl_once "$DL_URL" "$ip" "$port")
         if [ -z "$S" ]; then
             [ -n "$FAILNOTE" ] && FAILNOTE="$FAILNOTE "
             FAILNOTE="${FAILNOTE}样本${RUN}失败跳过"
@@ -934,7 +1013,7 @@ for entry in $(cat "$FSEL" | grep .); do
         continue
     fi
     echo "[$(date '+%m-%d %H:%M:%S')]   精测 [$M/$FAST_TOPN] $ip：${MB} MB/s（延迟 ${lat}ms ${colo}）$FAILNOTE" >> "$LOG"
-    echo "$AVG $lat $ip $colo" >> "$RANKED"
+    echo "$AVG $lat $ip $colo $port" >> "$RANKED"
 done
 rm -f "$FASTTMP" "$FSEL"
 RCNT0=$(grep -c . "$RANKED" 2>/dev/null); [ -z "$RCNT0" ] && RCNT0=0
@@ -949,14 +1028,15 @@ fi
 # 文件位于 /data/cfst/ 根目录，不再分 v6/v4 两个文件
 sort -rn "$RANKED" 2>/dev/null > "$RANKED.s" && mv "$RANKED.s" "$RANKED"
 
-# 行格式：[ip]:<BEST_PORT>#ip-<BEST_PORT>-延迟ms-速度MB/s-地区
-# 端口取自 BEST_PORT（默认 443）；历史解析用 FS="[][#-]"，端口字段不影响 $2/$6/$7/$8
+# 行格式：[ip]:<实际测速端口>#ip-<端口>-延迟ms-速度MB/s-地区
+# 端口取该 IP 的测速端口（显式 [IPv6]:端口 > 历史端口 > BEST_PORT），不再统一写 BEST_PORT
 # 首行为生成时间戳（# 开头，外部消费方按行解析时跳过 # 注释行即可）
 {
     echo "# updated: $(date '+%Y-%m-%d %H:%M:%S')"
-    head -$TOPN "$RANKED" | while read sp lat ip colo; do
+    head -$TOPN "$RANKED" | while read sp lat ip colo port; do
         mb=$(awk -v v="$sp" 'BEGIN{printf "%.2f", v/1048576}')
-        echo "[$ip]:$BEST_PORT#$ip-$BEST_PORT-${lat}ms-${mb}MB/s-$colo"
+        [ -z "$port" ] && port="$BEST_PORT"
+        echo "[$ip]:$port#$ip-$port-${lat}ms-${mb}MB/s-$colo"
     done
 } > "$DIR/$RESULT_FILE"
 rm -f "$RANKED"

@@ -1,5 +1,10 @@
-# IPv4 段源列表：每行一个订阅 URL
-# 所有源都会被拉取并合并（归一化后去重），某个源失败/为空自动跳过
-# 可自行添加其他兼容的优选段源；行首 # 为注释
-# 全部源失败时，自动用上次成功拉取的段源缓存（.seg.cache）兜底
-https://www.baipiao.eu.org/cloudflare/ips-v4
+# IPv4 段源列表：每行支持以下任意一种（订阅拉回来的内容同样按这些格式解析）
+#   1. 订阅地址   https://example.com/ip.txt
+#   2. CIDR 段    172.64.229.0/24          → 用 BEST_PORT 测速
+#   3. 纯 IP      172.64.229.88            → 用 BEST_PORT 测速
+#   4. IP:端口    172.64.229.88:8443#备注  → 用行内显式端口测速（# 后可跟备注）
+# 显式 IP:端口 全量入池（不参与 IP_PICK 抽样）；同一 IP 重复时显式端口优先
+# 所有源拉取后合并去重，某个源失败/为空自动跳过；行首 # 为整行注释
+# 段源缓存：仅当本轮解析出 CIDR 段时刷新 .seg.cache；全部源失败时用缓存兜底
+#https://www.baipiao.eu.org/cloudflare/ips-v4
+https://gh-proxy.org/https://raw.githubusercontent.com/meishero/filtercfipforcmliu/refs/heads/main/ip_filter_result_443_JP.txt
