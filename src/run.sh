@@ -3,7 +3,8 @@
 # CloudflareSpeedTest 双栈总调度（2026-11-03）
 # cron 定时入口。职责：
 #   1. 加载 config.txt（所有开关与参数统一在此文件维护）
-#   2. 按 V6_ENABLE / V4_ENABLE 开关决定是否执行对应栈的测速子脚本
+#   2. 按 ENABLE（通用）+ V6_ENABLE / V4_ENABLE（按栈覆盖）决定是否执行对应栈测速
+#      （两栈共用一个实现 run_stack.sh，用参数 v6 / v4 区分；绝大多数配置项已合并为通用项）
 #   3. 两个栈都处理完后调用 githubpush.sh 统一上传（其内部校验
 #      GH_UPLOAD_ENABLE 开关，关闭则静默跳过）
 #
@@ -11,8 +12,7 @@
 #   /data/cfst/run.sh          本脚本（总调度，日志 run.log）
 #   /data/cfst/config.txt      统一配置（开关/参数/token，600 权限）
 #   /data/cfst/githubpush.sh   GitHub 上传独立子脚本
-#   /data/cfst/run_v6.sh       IPv6 子脚本（独立可跑，只写本地结果）
-#   /data/cfst/run_v4.sh       IPv4 子脚本（独立可跑，只写本地结果）
+#   /data/cfst/run_stack.sh    单栈测速脚本（v4/v6 共用的唯一实现，用参数区分）
 #   /data/cfst/v6/             IPv6 数据独立目录（池/锁/日志/history，不含结果文件）
 #   /data/cfst/v4/             IPv4 数据独立目录（同上）
 #   /data/cfst/<RESULT_FILE>   两栈合并的结果文件（v6 先写并带头部，v4 追加；每轮开始清空）
@@ -36,8 +36,11 @@ if [ ! -f "$DIR/config.txt" ] || ! sh -n "$DIR/config.txt" 2>/dev/null; then
     exit 1
 fi
 . "$DIR/config.txt"
-LOG_KEEP_LINES="${LOG_KEEP_LINES:-500}"
 RESULT_FILE="${RESULT_FILE:-best_ip_dianxin.txt}"
+# 单轮超时现为通用项（兼容旧配置：旧版 V6_TIMEUP / V4_TIMEUP 均为 1200）
+TIMEUP="${TIMEUP:-1200}"
+# 日志保留行数写死（原配置项 LOG_KEEP_LINES 已删除）
+LOG_KEEP_LINES=1000
 
 # ---- 0.5 总调度锁（防止总流程重入；子脚本另有各自锁） ----
 # 【顺序要紧】锁检测必须先于清空结果文件：若后到的 cron 轮先删掉正在进行轮的
@@ -64,9 +67,9 @@ echo "[$(date '+%m-%d %H:%M:%S')]===== 总调度开始（v6 开关 $V6_ENABLE / 
 
 # ---- 1. IPv6 测速（受 V6_ENABLE 开关控制；timeout 防止单轮无限挂起） ----
 if [ "$V6_ENABLE" = "1" ]; then
-    timeout -t "$V6_TIMEUP" sh "$DIR/run_v6.sh"
+    timeout -t "$TIMEUP" sh "$DIR/run_stack.sh" v6
     V6RC=$?
-    [ "$V6RC" = "124" ] && echo "[$(date '+%m-%d %H:%M:%S')]v6 子脚本超过 ${V6_TIMEUP}s 被 timeout 强制结束" >> "$LOG"
+    [ "$V6RC" = "124" ] && echo "[$(date '+%m-%d %H:%M:%S')]v6 子脚本超过 ${TIMEUP}s 被 timeout 强制结束" >> "$LOG"
     echo "[$(date '+%m-%d %H:%M:%S')]v6 子脚本结束（退出码 $V6RC）" >> "$LOG"
 else
     V6RC=99
@@ -75,9 +78,9 @@ fi
 
 # ---- 2. IPv4 测速（受 V4_ENABLE 开关控制；timeout 防止单轮无限挂起） ----
 if [ "$V4_ENABLE" = "1" ]; then
-    timeout -t "$V4_TIMEUP" sh "$DIR/run_v4.sh"
+    timeout -t "$TIMEUP" sh "$DIR/run_stack.sh" v4
     V4RC=$?
-    [ "$V4RC" = "124" ] && echo "[$(date '+%m-%d %H:%M:%S')]v4 子脚本超过 ${V4_TIMEUP}s 被 timeout 强制结束" >> "$LOG"
+    [ "$V4RC" = "124" ] && echo "[$(date '+%m-%d %H:%M:%S')]v4 子脚本超过 ${TIMEUP}s 被 timeout 强制结束" >> "$LOG"
     echo "[$(date '+%m-%d %H:%M:%S')]v4 子脚本结束（退出码 $V4RC）" >> "$LOG"
 else
     V4RC=99
