@@ -12,6 +12,7 @@
 > v2 改动：两段式延迟测速 / 稳态速度口径 / 快筛改淘汰赛（不参与定序）/ 精测双样本 / GitHub 5xx 重试 / OOM 防护 / 日志按字节修剪
 > 部署位置：路由器 `/data/cfst/`（OpenWrt 18.06-SNAPSHOT / aarch64 / busybox 1.25.1 / 402MB 内存）
 > 文件清单：`run.sh`（总调度）· `run_stack.sh`（v4/v6 共用的唯一测速实现）· `githubpush.sh` · `config.txt` · `V6url.txt` · `V4url.txt` · `cfst`（XIU2 v2.3.5 二进制）
+> 中间文件：运行期产生的所有中间文件统一收在 `/data/cfst/tmp/`（总调度锁、去重标记、状态文件、各栈 `tmp/v4/` `tmp/v6/` 下的池/锁/段缓存/cfst_run.log/轮内临时文件），**整目录可删，下一轮自动重建**；`v4/`、`v6/` 只留长期数据（`run.log`、`history/`）。
 > 注：文中的 v2/v3/v5 是功能版本标签；`v4`/`v6`（含 IPv4/IPv6 前缀）指地址族，两者不是一回事。
 
 ---
@@ -63,8 +64,8 @@ cron（19 轮/天，01:00-06:00 不跑，其余每小时一轮，错开整点 :1
 - `sh -n config.txt` 语法校验，**失败 → 记日志退出(1)**。
 - 通用 `cfg <变量> <配置项名> [默认值]`：先读通用项，仅 `ENABLE` / `SELF_LAT` / `COLO_ALLOW` 再读本栈 `V4_`/`V6_` 项覆盖。
 - 本栈开关（通用 `ENABLE`，被 `V6_ENABLE` / `V4_ENABLE` 覆盖）≠1 → **静默退出(0)**。
-- 锁文件 `v6/.run.lock` / `v4/.run.lock`：PID 存活 + `/proc/PID/cmdline` 校验（`run_stack.sh`）。**进程活着 → 本轮退出**；死锁自动接管。
-- 配置项：`ENABLE` / `V6_ENABLE` / `V4_ENABLE`；写死：路径 `/data/cfst`（测试时可用环境变量 `CFST_DIR` 覆盖，线上不要设）、目录 `v6/` / `v4/`、锁文件名。
+- 锁文件 `tmp/v6/.run.lock` / `tmp/v4/.run.lock`（中间文件统一目录 `tmp/` 下）：PID 存活 + `/proc/PID/cmdline` 校验（`run_stack.sh`）。**进程活着 → 本轮退出**；死锁自动接管。
+- 配置项：`ENABLE` / `V6_ENABLE` / `V4_ENABLE`；写死：路径 `/data/cfst`（测试时可用环境变量 `CFST_DIR` 覆盖，线上不要设）、中间目录 `tmp/v6/` / `tmp/v4/`、长期数据目录 `v6/` / `v4/`、锁文件名。
 
 ### 0.5 下载源预检
 - HEAD 探测 `FAST_URL` 和 `DL_URL`，**任一非 200 → 整体回退**官方 `speed.cloudflare.com/__down`（5MB/10MB，写死）。
@@ -213,7 +214,7 @@ cron（19 轮/天，01:00-06:00 不跑，其余每小时一轮，错开整点 :1
   **超过 `KEEP=48` 份删最旧**（学习机制的输入，不可随意清空）。
 - 完成日志一行含：最优 IP / 延迟 / 速度 / 粗筛幸存数 / 延迟候选数 / 快筛数 / 精测数 / 上榜数 / **本轮下载流量** / 机场分布
   （旧的"达标速度标注" `SPEED_PASS` 已删除，它只影响日志文字）。
-- 日志：`v6/run.log` 保留最近 1000 行（写死，约 10 轮）；`v6/cfst_run.log` 每轮按 `tail -c 20000` 修剪
+- 日志：`v6/run.log` 保留最近 1000 行（写死，约 10 轮）；`tmp/v6/cfst_run.log` 每轮按 `tail -c 20000` 修剪
   （cfst 进度条用 `\r` 覆写、无换行，`tail -n` 无效）。
 
 ---
@@ -318,7 +319,7 @@ cron（19 轮/天，01:00-06:00 不跑，其余每小时一轮，错开整点 :1
 
 | 类别 | 内容 |
 |---|---|
-| 路径 | `/data/cfst`、`v6/`、`v4/`、`history/`、锁文件 `.run.lock`、`.push_*.md5`、`.gh_resp`、`.status.txt`、`.bytes`、`.lat1.*` |
+| 路径 | `/data/cfst`、`v6/`、`v4/`（长期数据：run.log、history/）、`tmp/`（中间文件统一目录：总调度锁 `.master.lock`、`.push_*.md5`、`.gh_resp`、`.status.txt`、各栈 `tmp/v4/` `tmp/v6/` 下的 `.run.lock`、池 `pool.txt`/`pool.ports`、段缓存 `.seg.cache`、`cfst_run.log` 及轮内临时文件 `.bytes`、`.lat1.*` 等） |
 | cron | 19 轮/天：`17 0,6-23 * * *`（每小时一轮、错开整点 :17，01:00-06:00 不跑；系统 crontab，不在 config） |
 | cfst 固定参数 | `-httping -dd -p 0 -httping-code 204`；延迟门槛 `-tl`、丢包 `-tlr`、探测次数 `-t` 均走配置 |
 | 下载源预检端口 | HEAD 预检与 429 闸门仍走原始 URL 的 443（只判源可用性）；正式延迟/下载测速按 `pool.ports` 的端口走，不再写死 443 |
@@ -414,7 +415,7 @@ history/ ──所有best──> .hist.pp(上榜IP+历史端口) ─────
 
 | 场景 | 操作 |
 |---|---|
-| 看系统健康 | `cat /data/cfst/.status.txt` 或仓库里的 `status_*.txt`（含两栈最后一条完成日志 + 机场分布） |
+| 看系统健康 | `cat /data/cfst/tmp/.status.txt` 或仓库里的 `status_*.txt`（含两栈最后一条完成日志 + 机场分布） |
 | 看本轮细节 | `tail -50 /data/cfst/v6/run.log`（每轮 ~40 行：池构建/快筛/精测/汇总） |
 | 手工跑一轮 | `sh /data/cfst/run.sh`（会连带上传 GitHub；只想本地测就 `sh /data/cfst/run_stack.sh v6` 或 `... v4`） |
 | 临时停跑 | `crontab -l` 里把 `17 0,6-23 * * *` 那行前加 `#` |

@@ -15,8 +15,10 @@
 #   开关      config.txt 的 ENABLE（通用）+ V4_ENABLE / V6_ENABLE（按栈覆盖）
 #   配置      config.txt 的通用项两栈共用；仅 SELF_LAT / COLO_ALLOW 支持 V4_/V6_ 覆盖
 #   段源文件  V4url.txt / V6url.txt
-#   数据目录  /data/cfst/v4/ 与 /data/cfst/v6/（池、锁、日志、history 各自独立，
-#             githubpush.sh 读取的 v4/run.log、v6/run.log 路径不变）
+#   中间文件  /data/cfst/tmp/<stack>/ 统一目录（池 pool.txt/pool.ports、锁、.seg.cache 段缓存、
+#             cfst_run.log、全部轮内临时文件；整目录可删，下一轮自动重建）
+#   长期数据  /data/cfst/v4/ 与 /data/cfst/v6/ 只留 run.log 与 history/ 归档
+#             （githubpush.sh 读取的 v4/run.log、v6/run.log 路径不变）
 #
 # 【段源每行写法】订阅 URL / CIDR 段 / 纯 IP / IP:端口（v6 必须写成 [IPv6]:端口）
 #   订阅返回的内容按同样规则解析。结果文件每行写该 IP 实际测速用的端口。
@@ -67,6 +69,10 @@ DIR="${CFST_DIR:-/data/cfst}"   # 测试时可覆盖；路由器上保持默认
 SDIR="$DIR/$S"
 URLFILE="$DIR/${U}url.txt"
 LOG="$SDIR/run.log"
+# 中间文件统一目录（池/锁/段缓存/轮内临时文件全在这里，整目录可删，下一轮自动重建）
+TMP="$DIR/tmp/$S"
+LOGTMP="$TMP/run.log.tmp"
+mkdir -p "$TMP"
 mkdir -p "$SDIR"
 cd "$DIR" || exit 1
 
@@ -141,7 +147,7 @@ unset _RAW_PORT
 
 # ---- 0. 锁文件：PID 存活检测（进程活着本轮退出；死锁自动接管） ----
 # 锁文件在各自的数据目录里，所以只需确认持锁进程是本脚本即可（绝对/相对路径启动都认）。
-LOCK="$SDIR/.run.lock"
+LOCK="$TMP/.run.lock"
 if [ -f "$LOCK" ]; then
     OLD_PID=$(cat "$LOCK" 2>/dev/null)
     if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null \
@@ -236,7 +242,7 @@ dl_once() {
                 continue
                 ;;
         esac
-        [ -n "$SIZE" ] && echo "$SIZE" >> "$SDIR/.bytes"
+        [ -n "$SIZE" ] && echo "$SIZE" >> "$TMP/.bytes"
         awk -v s="$SIZE" -v a="$TTFB" -v b="$TOT" 'BEGIN{d=b-a; if(d<0.2) d=b*0.2; printf "%.0f\n", (b>0 ? s/d : 0)}'
         return 0
     done
@@ -252,22 +258,22 @@ lat_scan() {
     echo "IP 地址,已发送,已接收,丢包率,平均延迟,下载速度(MB/s),地区码,测速端口" > "$OUTCSV"
     GRP_OK=1
     for GRP_P in $(awk '{print $2}' "$PP" | sort -un); do
-        awk -v p="$GRP_P" '$2==p{print $1}' "$PP" > "$SDIR/.grp.ips"
-        [ -s "$SDIR/.grp.ips" ] || continue
-        rm -f "$SDIR/.grp.csv"
+        awk -v p="$GRP_P" '$2==p{print $1}' "$PP" > "$TMP/.grp.ips"
+        [ -s "$TMP/.grp.ips" ] || continue
+        rm -f "$TMP/.grp.csv"
         if [ -n "$TLR" ]; then
-            "$DIR/cfst" -f "$SDIR/.grp.ips" -httping -tp "$GRP_P" -n "$LAT_THREAD" -t "$TRYS" -dd -p 0 \
-                -url "$LAT_URL" -httping-code 204 -tl "$TL" -tlr "$TLR" -o "$SDIR/.grp.csv" \
+            "$DIR/cfst" -f "$TMP/.grp.ips" -httping -tp "$GRP_P" -n "$LAT_THREAD" -t "$TRYS" -dd -p 0 \
+                -url "$LAT_URL" -httping-code 204 -tl "$TL" -tlr "$TLR" -o "$TMP/.grp.csv" \
                 >> "$CLOG" 2>&1
         else
-            "$DIR/cfst" -f "$SDIR/.grp.ips" -httping -tp "$GRP_P" -n "$LAT_THREAD" -t "$TRYS" -dd -p 0 \
-                -url "$LAT_URL" -httping-code 204 -tl "$TL" -o "$SDIR/.grp.csv" \
+            "$DIR/cfst" -f "$TMP/.grp.ips" -httping -tp "$GRP_P" -n "$LAT_THREAD" -t "$TRYS" -dd -p 0 \
+                -url "$LAT_URL" -httping-code 204 -tl "$TL" -o "$TMP/.grp.csv" \
                 >> "$CLOG" 2>&1
         fi
         # 只收本栈地址开头的行（are 由栈决定）
-        awk -F, -v p="$GRP_P" -v are="$ARE" 'NR>1 && $1 ~ are {print $0","p}' "$SDIR/.grp.csv" >> "$OUTCSV" 2>/dev/null
-        [ -s "$SDIR/.grp.csv" ] && GRP_OK=0
-        rm -f "$SDIR/.grp.csv" "$SDIR/.grp.ips"
+        awk -F, -v p="$GRP_P" -v are="$ARE" 'NR>1 && $1 ~ are {print $0","p}' "$TMP/.grp.csv" >> "$OUTCSV" 2>/dev/null
+        [ -s "$TMP/.grp.csv" ] && GRP_OK=0
+        rm -f "$TMP/.grp.csv" "$TMP/.grp.ips"
     done
     return $GRP_OK
 }
@@ -279,10 +285,10 @@ echo "[$(date '+%m-%d %H:%M:%S')]===== 开始 ${LABEL} 测速（/${SEGBITS} 段�
 HIST_FILES=$(ls -t "$SDIR"/history/best_*.txt 2>/dev/null)
 
 # 1a. 段源拉取：URL → .sub.raw；本地行 → .local.raw
-: > "$SDIR/.seg.file"; : > "$SDIR/.ips.file"; : > "$SDIR/.pp.file"
-: > "$SDIR/.seg.sub";  : > "$SDIR/.ips.sub";  : > "$SDIR/.pp.sub"
-: > "$SDIR/.local.raw"; : > "$SDIR/.sub.raw"
-rm -f "$SDIR/.fetch.ok"
+: > "$TMP/.seg.file"; : > "$TMP/.ips.file"; : > "$TMP/.pp.file"
+: > "$TMP/.seg.sub";  : > "$TMP/.ips.sub";  : > "$TMP/.pp.sub"
+: > "$TMP/.local.raw"; : > "$TMP/.sub.raw"
+rm -f "$TMP/.fetch.ok"
 if [ -f "$URLFILE" ]; then
     grep -vE '^[[:space:]]*#|^[[:space:]]*$' "$URLFILE" | while read SU; do
         [ -n "$SU" ] || continue
@@ -290,20 +296,20 @@ if [ -f "$URLFILE" ]; then
             http://*|https://*)
                 r=0
                 while [ "$r" -le "$SRC_RETRY" ]; do
-                    curl -s -k --connect-timeout "$SRC_CONNECT_TIMEOUT" --max-time "$SRC_FETCH_TIMEOUT" "$SU" > "$SDIR/.fetch.raw" 2>/dev/null
-                    [ -s "$SDIR/.fetch.raw" ] && break
+                    curl -s -k --connect-timeout "$SRC_CONNECT_TIMEOUT" --max-time "$SRC_FETCH_TIMEOUT" "$SU" > "$TMP/.fetch.raw" 2>/dev/null
+                    [ -s "$TMP/.fetch.raw" ] && break
                     r=$((r + 1))
                     [ "$r" -le "$SRC_RETRY" ] && sleep 2
                 done
-                if [ -s "$SDIR/.fetch.raw" ]; then
-                    cat "$SDIR/.fetch.raw" >> "$SDIR/.sub.raw"
-                    touch "$SDIR/.fetch.ok"
+                if [ -s "$TMP/.fetch.raw" ]; then
+                    cat "$TMP/.fetch.raw" >> "$TMP/.sub.raw"
+                    touch "$TMP/.fetch.ok"
                 else
                     echo "[$(date '+%m-%d %H:%M:%S')]  订阅源拉取失败（重试 $SRC_RETRY 次后仍空）：$SU" >> "$LOG"
                 fi
-                rm -f "$SDIR/.fetch.raw"
+                rm -f "$TMP/.fetch.raw"
                 ;;
-            *) echo "$SU" >> "$SDIR/.local.raw" ;;
+            *) echo "$SU" >> "$TMP/.local.raw" ;;
         esac
     done
 fi
@@ -339,9 +345,9 @@ classify() {
     END { close(segf); close(ipf); close(ppf) }
     ' "$1"
 }
-classify "$SDIR/.local.raw" "$SDIR/.seg.file" "$SDIR/.ips.file" "$SDIR/.pp.file"
-[ -s "$SDIR/.sub.raw" ] && classify "$SDIR/.sub.raw" "$SDIR/.seg.sub" "$SDIR/.ips.sub" "$SDIR/.pp.sub"
-rm -f "$SDIR/.local.raw" "$SDIR/.sub.raw" "$SDIR/.fetch.raw"
+classify "$TMP/.local.raw" "$TMP/.seg.file" "$TMP/.ips.file" "$TMP/.pp.file"
+[ -s "$TMP/.sub.raw" ] && classify "$TMP/.sub.raw" "$TMP/.seg.sub" "$TMP/.ips.sub" "$TMP/.pp.sub"
+rm -f "$TMP/.local.raw" "$TMP/.sub.raw" "$TMP/.fetch.raw"
 
 # 学习段键程序（1b 历史段 / 3a 快筛同段键共用）：IP → 所在段
 #   v4：x.y.z.0/24（本身就是 CIDR）；v6：前 3 组 a:b:c（历史段处再补 ::/48）
@@ -357,22 +363,22 @@ function segkey(ip,   p,nl,nr,L,R,o) {
 # 历史行字段位置见 HIP / HPORT / HLAT：v4 FS=[-#] $2=ip $3=端口；v6 FS=[][#-] $2=ip $5=端口
 
 # 1b. 历史数据（唯一的历史通道）：所有 best_*.txt 的上榜 IP + 其端口，以及所在段
-: > "$SDIR/.hist.pp"
-: > "$SDIR/.seg.hist"
+: > "$TMP/.hist.pp"
+: > "$TMP/.seg.hist"
 if [ -n "$HIST_FILES" ]; then
     # ① 明确 IP:端口：每个 IP 保留最新文件里的端口（ls -t 从新到旧，first-wins）
     awk -F"$HFS" -v are="$ARE" -v hip="$HIP" -v hport="$HPORT" \
         '{ ip=$hip; p=$hport; if (ip ~ are && p ~ /^[0-9]+$/ && p+0>0 && p+0<65536) print ip, p }' \
         $HIST_FILES 2>/dev/null \
-      | awk '{ if (!($1 in m)) m[$1]=$2 } END { for (i in m) print i, m[i] }' > "$SDIR/.hist.pp"
+      | awk '{ if (!($1 in m)) m[$1]=$2 } END { for (i in m) print i, m[i] }' > "$TMP/.hist.pp"
     # ② 历史段：上榜 IP 的所在段归一化后按出现次数降序取 LEARN_MAX 个
     awk -F"$HFS" -v fam="$FAM" -v are="$ARE" -v hip="$HIP" "$SEGKEYAWK"'
         { ip=$hip; if (ip ~ are) { k=segkey(ip); if (fam==6) k=k"::/48"; print k } }' \
         $HIST_FILES 2>/dev/null \
-      | sort | uniq -c | sort -rn | head -n "$LEARN_MAX" | awk '{print $2}' > "$SDIR/.seg.hist"
+      | sort | uniq -c | sort -rn | head -n "$LEARN_MAX" | awk '{print $2}' > "$TMP/.seg.hist"
 fi
-HISTIPCNT=$(grep -c . "$SDIR/.hist.pp" 2>/dev/null); [ -z "$HISTIPCNT" ] && HISTIPCNT=0
-HISTSEGCNT=$(grep -c . "$SDIR/.seg.hist" 2>/dev/null); [ -z "$HISTSEGCNT" ] && HISTSEGCNT=0
+HISTIPCNT=$(grep -c . "$TMP/.hist.pp" 2>/dev/null); [ -z "$HISTIPCNT" ] && HISTIPCNT=0
+HISTSEGCNT=$(grep -c . "$TMP/.seg.hist" 2>/dev/null); [ -z "$HISTSEGCNT" ] && HISTSEGCNT=0
 
 # 段归一化程序（订阅段 / 文件段共用）：v4→/24 基准，v6→/48 基准，粗段跳过
 NORMAWK='
@@ -407,44 +413,44 @@ function d2h(n,   r) { if(n==0) return "0"; r=""; while(n>0){r=substr("012345678
     }
 }'
 # 1c. 段归一化 + 去重
-: > "$SDIR/.seg.sub.norm"; : > "$SDIR/.seg.file.norm"
-if [ -s "$SDIR/.seg.sub" ]; then
-    awk -F'/' -v fam="$FAM" -v mark=1 "$NORMAWK" "$SDIR/.seg.sub" 2>/dev/null \
-        | grep -v '^SKIP_COARSE ' | sort -u > "$SDIR/.seg.sub.norm"
-    SKIPN=$(awk -F'/' -v m="$SEGMIN" '$2+0<m' "$SDIR/.seg.sub" 2>/dev/null | grep -c .)
+: > "$TMP/.seg.sub.norm"; : > "$TMP/.seg.file.norm"
+if [ -s "$TMP/.seg.sub" ]; then
+    awk -F'/' -v fam="$FAM" -v mark=1 "$NORMAWK" "$TMP/.seg.sub" 2>/dev/null \
+        | grep -v '^SKIP_COARSE ' | sort -u > "$TMP/.seg.sub.norm"
+    SKIPN=$(awk -F'/' -v m="$SEGMIN" '$2+0<m' "$TMP/.seg.sub" 2>/dev/null | grep -c .)
     [ -z "$SKIPN" ] && SKIPN=0
     [ "$SKIPN" -gt 0 ] && echo "[$(date '+%m-%d %H:%M:%S')]  归一化：$SKIPN 条粗于 /$SEGMIN 的段展开量过大已跳过" >> "$LOG"
 fi
-if [ -s "$SDIR/.seg.file" ]; then
-    awk -F'/' -v fam="$FAM" -v mark=0 "$NORMAWK" "$SDIR/.seg.file" 2>/dev/null \
-        | sort -u > "$SDIR/.seg.file.norm"
+if [ -s "$TMP/.seg.file" ]; then
+    awk -F'/' -v fam="$FAM" -v mark=0 "$NORMAWK" "$TMP/.seg.file" 2>/dev/null \
+        | sort -u > "$TMP/.seg.file.norm"
 fi
 # 段源缓存兜底：订阅成功刷新缓存，订阅失败且本轮无订阅段时用缓存并入
-if [ -f "$SDIR/.fetch.ok" ] && [ -s "$SDIR/.seg.sub.norm" ]; then
-    cp "$SDIR/.seg.sub.norm" "$SDIR/.seg.cache" 2>/dev/null
-elif [ ! -f "$SDIR/.fetch.ok" ] && [ -s "$SDIR/.seg.cache" ]; then
-    cat "$SDIR/.seg.sub.norm" "$SDIR/.seg.cache" 2>/dev/null | sort -u > "$SDIR/.seg.sub.norm.tmp"
-    mv "$SDIR/.seg.sub.norm.tmp" "$SDIR/.seg.sub.norm"
+if [ -f "$TMP/.fetch.ok" ] && [ -s "$TMP/.seg.sub.norm" ]; then
+    cp "$TMP/.seg.sub.norm" "$TMP/.seg.cache" 2>/dev/null
+elif [ ! -f "$TMP/.fetch.ok" ] && [ -s "$TMP/.seg.cache" ]; then
+    cat "$TMP/.seg.sub.norm" "$TMP/.seg.cache" 2>/dev/null | sort -u > "$TMP/.seg.sub.norm.tmp"
+    mv "$TMP/.seg.sub.norm.tmp" "$TMP/.seg.sub.norm"
     echo "[$(date '+%m-%d %H:%M:%S')]  订阅源拉取失败，已用段源缓存兜底" >> "$LOG"
 fi
-SUBSEGCNT=$(grep -c . "$SDIR/.seg.sub.norm" 2>/dev/null); [ -z "$SUBSEGCNT" ] && SUBSEGCNT=0
-FILESEGCNT=$(grep -c . "$SDIR/.seg.file.norm" 2>/dev/null); [ -z "$FILESEGCNT" ] && FILESEGCNT=0
+SUBSEGCNT=$(grep -c . "$TMP/.seg.sub.norm" 2>/dev/null); [ -z "$SUBSEGCNT" ] && SUBSEGCNT=0
+FILESEGCNT=$(grep -c . "$TMP/.seg.file.norm" 2>/dev/null); [ -z "$FILESEGCNT" ] && FILESEGCNT=0
 
 # 1d. 订阅段随机抽段补足到 SEG_PICK：名额 = SEG_PICK - 历史段数，排除历史段与文件段
 PICKED=0
-: > "$SDIR/.seg.pick"
+: > "$TMP/.seg.pick"
 REMAIN=$((SEG_PICK - HISTSEGCNT)); [ "$REMAIN" -lt 0 ] && REMAIN=0
 if [ "$REMAIN" -gt 0 ] && [ "$SUBSEGCNT" -gt 0 ]; then
-    cat "$SDIR/.seg.hist" "$SDIR/.seg.file.norm" 2>/dev/null | sort -u > "$SDIR/.seg.excl"
-    grep -Fvxf "$SDIR/.seg.excl" "$SDIR/.seg.sub.norm" 2>/dev/null > "$SDIR/.seg.rest"
-    RESTN=$(grep -c . "$SDIR/.seg.rest" 2>/dev/null); [ -z "$RESTN" ] && RESTN=0
-    [ "$RESTN" -lt "$REMAIN" ] && cp "$SDIR/.seg.sub.norm" "$SDIR/.seg.rest"
+    cat "$TMP/.seg.hist" "$TMP/.seg.file.norm" 2>/dev/null | sort -u > "$TMP/.seg.excl"
+    grep -Fvxf "$TMP/.seg.excl" "$TMP/.seg.sub.norm" 2>/dev/null > "$TMP/.seg.rest"
+    RESTN=$(grep -c . "$TMP/.seg.rest" 2>/dev/null); [ -z "$RESTN" ] && RESTN=0
+    [ "$RESTN" -lt "$REMAIN" ] && cp "$TMP/.seg.sub.norm" "$TMP/.seg.rest"
     RSEED=$(head -c 8 /dev/urandom 2>/dev/null | md5sum 2>/dev/null | cut -c1-8)
     [ -z "$RSEED" ] && RSEED="1a2b3c4d"
     awk -v hx="$RSEED" 'function h2d(s,  i,c,r){r=0;for(i=1;i<=length(s);i++){c=index("0123456789abcdef",tolower(substr(s,i,1)))-1;r=r*16+c}return r}
-         BEGIN{srand(h2d(hx))}{print rand()"\t"$0}' "$SDIR/.seg.rest" 2>/dev/null \
-        | sort -n | head -n "$REMAIN" | cut -f2- > "$SDIR/.seg.pick"
-    PICKED=$(grep -c . "$SDIR/.seg.pick" 2>/dev/null); [ -z "$PICKED" ] && PICKED=0
+         BEGIN{srand(h2d(hx))}{print rand()"\t"$0}' "$TMP/.seg.rest" 2>/dev/null \
+        | sort -n | head -n "$REMAIN" | cut -f2- > "$TMP/.seg.pick"
+    PICKED=$(grep -c . "$TMP/.seg.pick" 2>/dev/null); [ -z "$PICKED" ] && PICKED=0
 fi
 
 # 段展开程序（分支⑤）：每段生成 n 个段内随机 IP
@@ -525,38 +531,38 @@ expand_segs() {
 }
 
 # 1e. 总 CIDR 池 = 历史段 + 订阅抽段 + 文件段，去重后整池统一展开 IPS_PER_SEG 个 IP
-cat "$SDIR/.seg.hist" "$SDIR/.seg.pick" "$SDIR/.seg.file.norm" 2>/dev/null \
-    | grep -E "$SEGRE" | sort -u > "$SDIR/.seg.all"
-SEGALL=$(grep -c . "$SDIR/.seg.all" 2>/dev/null); [ -z "$SEGALL" ] && SEGALL=0
-expand_segs "$SDIR/.seg.all" "$IPS_PER_SEG" "$SDIR/.seg.exp"
+cat "$TMP/.seg.hist" "$TMP/.seg.pick" "$TMP/.seg.file.norm" 2>/dev/null \
+    | grep -E "$SEGRE" | sort -u > "$TMP/.seg.all"
+SEGALL=$(grep -c . "$TMP/.seg.all" 2>/dev/null); [ -z "$SEGALL" ] && SEGALL=0
+expand_segs "$TMP/.seg.all" "$IPS_PER_SEG" "$TMP/.seg.exp"
 EXPCNT=$EXPOUT
 
 # 1f. 明确 IP:端口 通道：纯 IP 补 BEST_PORT 打底 → 历史端口 → 文件/订阅显式端口（后者覆盖前者）
-awk -v p="$BEST_PORT" '{print $1, p}' "$SDIR/.ips.file" "$SDIR/.ips.sub" 2>/dev/null > "$SDIR/.fixed.pp"
-cat "$SDIR/.hist.pp" >> "$SDIR/.fixed.pp"
-cat "$SDIR/.pp.file" "$SDIR/.pp.sub" >> "$SDIR/.fixed.pp"
-FIXEDCNT=$(grep -c . "$SDIR/.fixed.pp" 2>/dev/null); [ -z "$FIXEDCNT" ] && FIXEDCNT=0
+awk -v p="$BEST_PORT" '{print $1, p}' "$TMP/.ips.file" "$TMP/.ips.sub" 2>/dev/null > "$TMP/.fixed.pp"
+cat "$TMP/.hist.pp" >> "$TMP/.fixed.pp"
+cat "$TMP/.pp.file" "$TMP/.pp.sub" >> "$TMP/.fixed.pp"
+FIXEDCNT=$(grep -c . "$TMP/.fixed.pp" 2>/dev/null); [ -z "$FIXEDCNT" ] && FIXEDCNT=0
 
 # 1g. 池组装 + 端口映射
-{ cat "$SDIR/.seg.exp" 2>/dev/null; awk '{print $1}' "$SDIR/.fixed.pp" 2>/dev/null; } \
-    | grep -E "$POOLRE" | sort -u > "$SDIR/pool.txt"
-PCNT=$(grep -c . "$SDIR/pool.txt" 2>/dev/null); [ -z "$PCNT" ] && PCNT=0
-: > "$SDIR/.ports.raw"
-awk -v p="$BEST_PORT" '{print $0, p}' "$SDIR/pool.txt" >> "$SDIR/.ports.raw"
-cat "$SDIR/.fixed.pp" >> "$SDIR/.ports.raw"
-awk '{ m[$1]=$2 } END { for (i in m) print i, m[i] }' "$SDIR/.ports.raw" | sort > "$SDIR/pool.ports"
-PGRPS=$(awk '{print $2}' "$SDIR/pool.ports" | sort -u | grep -c .)
+{ cat "$TMP/.seg.exp" 2>/dev/null; awk '{print $1}' "$TMP/.fixed.pp" 2>/dev/null; } \
+    | grep -E "$POOLRE" | sort -u > "$TMP/pool.txt"
+PCNT=$(grep -c . "$TMP/pool.txt" 2>/dev/null); [ -z "$PCNT" ] && PCNT=0
+: > "$TMP/.ports.raw"
+awk -v p="$BEST_PORT" '{print $0, p}' "$TMP/pool.txt" >> "$TMP/.ports.raw"
+cat "$TMP/.fixed.pp" >> "$TMP/.ports.raw"
+awk '{ m[$1]=$2 } END { for (i in m) print i, m[i] }' "$TMP/.ports.raw" | sort > "$TMP/pool.ports"
+PGRPS=$(awk '{print $2}' "$TMP/pool.ports" | sort -u | grep -c .)
 [ -z "$PGRPS" ] && PGRPS=0
-PGRP_DIST=$(awk '{print $2}' "$SDIR/pool.ports" | sort | uniq -c | awk '{printf "%s:%s条 ", $2, $1}')
+PGRP_DIST=$(awk '{print $2}' "$TMP/pool.ports" | sort | uniq -c | awk '{printf "%s:%s条 ", $2, $1}')
 echo "[$(date '+%m-%d %H:%M:%S')]池构建：明确IP $FIXEDCNT 个（历史 $HISTIPCNT + 文件/订阅显式与纯IP $((FIXEDCNT - HISTIPCNT))）｜ CIDR 池 $SEGALL 段（历史段 $HISTSEGCNT + 订阅抽段 $PICKED + 文件段 $FILESEGCNT）→ 展开 $EXPCNT 个 IP ｜ pool.txt 共 $PCNT 行 ｜ 端口组 $PGRPS 个（默认 $BEST_PORT）：$PGRP_DIST" >> "$LOG"
-rm -f "$SDIR/.seg.file" "$SDIR/.ips.file" "$SDIR/.pp.file" "$SDIR/.seg.sub" "$SDIR/.ips.sub" \
-      "$SDIR/.pp.sub" "$SDIR/.seg.sub.norm" "$SDIR/.seg.sub.norm.tmp" "$SDIR/.seg.file.norm" \
-      "$SDIR/.seg.excl" "$SDIR/.seg.rest" "$SDIR/.seg.pick" "$SDIR/.seg.hist" "$SDIR/.seg.all" \
-      "$SDIR/.seg.exp" "$SDIR/.hist.pp" "$SDIR/.fixed.pp" "$SDIR/.ports.raw"
+rm -f "$TMP/.seg.file" "$TMP/.ips.file" "$TMP/.pp.file" "$TMP/.seg.sub" "$TMP/.ips.sub" \
+      "$TMP/.pp.sub" "$TMP/.seg.sub.norm" "$TMP/.seg.sub.norm.tmp" "$TMP/.seg.file.norm" \
+      "$TMP/.seg.excl" "$TMP/.seg.rest" "$TMP/.seg.pick" "$TMP/.seg.hist" "$TMP/.seg.all" \
+      "$TMP/.seg.exp" "$TMP/.hist.pp" "$TMP/.fixed.pp" "$TMP/.ports.raw"
 
 if [ "$PCNT" -eq 0 ]; then
     echo "[$(date '+%m-%d %H:%M:%S')]池为空（细分段源失效且无历史），本轮退出，$RESULT_FILE 保留上次值" >> "$LOG"
-    tail -"$LOG_KEEP_LINES" "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+    tail -"$LOG_KEEP_LINES" "$LOG" > "$LOGTMP" 2>/dev/null && mv "$LOGTMP" "$LOG"
     exit 1
 fi
 
@@ -573,71 +579,71 @@ OOMHIT=0
 while :; do
     ROUND=$((ROUND + 1))
     sync 2>/dev/null; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null
-    rm -f "$SDIR/.lat.csv" "$SDIR/.lat1.csv" "$SDIR/.lat1.ports"
-    : > "$SDIR/cfst_run.log"
+    rm -f "$TMP/.lat.csv" "$TMP/.lat1.csv" "$TMP/.lat1.ports"
+    : > "$TMP/cfst_run.log"
     # 第一段：按端口分组粗筛（组内 -tp 该端口；合并 CSV 末列记录端口）
-    lat_scan "$SDIR/pool.ports" "$LAT_TIMEOUT" "$PASS1_LAT" "" "$SDIR/.lat1.csv" "$SDIR/cfst_run.log"
+    lat_scan "$TMP/pool.ports" "$LAT_TIMEOUT" "$PASS1_LAT" "" "$TMP/.lat1.csv" "$TMP/cfst_run.log"
     RC=$?
     # 启动期 OOM：Go runtime 拿不到堆内存时二进制会立刻带栈退出，此时轮转 30 次毫无意义
-    if [ "$RC" -ne 0 ] && grep -q "out of memory" "$SDIR/cfst_run.log" 2>/dev/null; then
+    if [ "$RC" -ne 0 ] && grep -q "out of memory" "$TMP/cfst_run.log" 2>/dev/null; then
         OOMHIT=$((OOMHIT + 1))
         echo "[$(date '+%m-%d %H:%M:%S')]cfst 启动期内存不足（heap arena map），第 $OOMHIT 次；并发 $LAT_THREAD → $OOM_THREAD 后重试" >> "$LOG"
         [ "$OOMHIT" -ge 2 ] && {
             echo "[$(date '+%m-%d %H:%M:%S')]内存不足连续 $OOMHIT 次，放弃本轮，$RESULT_FILE 保留上次值" >> "$LOG"
-            tail -30 "$SDIR/cfst_run.log" >> "$LOG" 2>/dev/null
-            tail -"$LOG_KEEP_LINES" "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+            tail -30 "$TMP/cfst_run.log" >> "$LOG" 2>/dev/null
+            tail -"$LOG_KEEP_LINES" "$LOG" > "$LOGTMP" 2>/dev/null && mv "$LOGTMP" "$LOG"
             exit 1
         }
         LAT_THREAD="$OOM_THREAD"
         sleep 10
         continue
     fi
-    awk -F, -v are="$ARE" 'NR>1 && $1 ~ are {print $1" "$NF}' "$SDIR/.lat1.csv" 2>/dev/null > "$SDIR/.lat1.ports"
-    P1CNT=$(grep -c . "$SDIR/.lat1.ports" 2>/dev/null); [ -z "$P1CNT" ] && P1CNT=0
+    awk -F, -v are="$ARE" 'NR>1 && $1 ~ are {print $1" "$NF}' "$TMP/.lat1.csv" 2>/dev/null > "$TMP/.lat1.ports"
+    P1CNT=$(grep -c . "$TMP/.lat1.ports" 2>/dev/null); [ -z "$P1CNT" ] && P1CNT=0
     # 第二段：幸存者复测（t=LAT_TRYS 次取平均 + 丢包上限 LAT_LOSS）
     if [ "$RC" -eq 0 ] && [ "$P1CNT" -gt 0 ]; then
-        lat_scan "$SDIR/.lat1.ports" "$LAT_TRYS" "$SELF_LAT" "$LAT_LOSS" "$SDIR/.lat.csv" "$SDIR/cfst_run.log"
+        lat_scan "$TMP/.lat1.ports" "$LAT_TRYS" "$SELF_LAT" "$LAT_LOSS" "$TMP/.lat.csv" "$TMP/cfst_run.log"
         RC=$?
     fi
-    CNT=$(awk -F, -v are="$ARE" 'NR>1 && $1 ~ are {n++} END{print n+0}' "$SDIR/.lat.csv" 2>/dev/null)
+    CNT=$(awk -F, -v are="$ARE" 'NR>1 && $1 ~ are {n++} END{print n+0}' "$TMP/.lat.csv" 2>/dev/null)
     [ -z "$CNT" ] && CNT=0
     [ $RC -eq 0 ] && [ "$CNT" -gt 0 ] && break
     if [ "$ROUND" -ge "$MAX_SCAN_ROUNDS" ]; then
         echo "[$(date '+%m-%d %H:%M:%S')]延迟测速连续 $ROUND 轮失败，放弃本轮，$RESULT_FILE 保留上次值" >> "$LOG"
-        tail -30 "$SDIR/cfst_run.log" >> "$LOG" 2>/dev/null
-        tail -"$LOG_KEEP_LINES" "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+        tail -30 "$TMP/cfst_run.log" >> "$LOG" 2>/dev/null
+        tail -"$LOG_KEEP_LINES" "$LOG" > "$LOGTMP" 2>/dev/null && mv "$LOGTMP" "$LOG"
         exit 1
     fi
     echo "[$(date '+%m-%d %H:%M:%S')]第 $ROUND 轮延迟测速无结果（第一段 $P1CNT 个候选、退出码 $RC），探测 429 状态" >> "$LOG"
     if ! wait_429_clear "$LAT_URL"; then
         echo "[$(date '+%m-%d %H:%M:%S')]429 等待超限，放弃本轮，$RESULT_FILE 保留上次值" >> "$LOG"
-        tail -"$LOG_KEEP_LINES" "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+        tail -"$LOG_KEEP_LINES" "$LOG" > "$LOGTMP" 2>/dev/null && mv "$LOGTMP" "$LOG"
         exit 1
     fi
     FATAL=$((FATAL + 1))
     if [ "$FATAL" -ge 3 ]; then
         echo "[$(date '+%m-%d %H:%M:%S')]端点无 429 仍连续 $FATAL 轮失败，疑似致命问题（二进制/段源/网络），放弃本轮" >> "$LOG"
-        tail -30 "$SDIR/cfst_run.log" >> "$LOG" 2>/dev/null
-        tail -"$LOG_KEEP_LINES" "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+        tail -30 "$TMP/cfst_run.log" >> "$LOG" 2>/dev/null
+        tail -"$LOG_KEEP_LINES" "$LOG" > "$LOGTMP" 2>/dev/null && mv "$LOGTMP" "$LOG"
         exit 1
     fi
     echo "[$(date '+%m-%d %H:%M:%S')]端点未被限流，开始第 $((ROUND + 1)) 轮重扫" >> "$LOG"
 done
 echo "[$(date '+%m-%d %H:%M:%S')]延迟测速完成（第 $ROUND 轮，两段式 t=1→t=$LAT_TRYS、丢包≤$LAT_LOSS）：粗筛幸存 $P1CNT 个 → 精测延迟 $CNT 个候选（<$SELF_LAT ms），取前 $DL_TOPN 名进入快筛" >> "$LOG"
-rm -f "$SDIR/.lat1.csv" "$SDIR/.lat1.ports"
+rm -f "$TMP/.lat1.csv" "$TMP/.lat1.ports"
 # cfst 进度条用 \r 覆写无换行，两段式会让 cfst_run.log 涨到 ~100KB/轮；只保留最后 20KB
-tail -c 20000 "$SDIR/cfst_run.log" > "$SDIR/.c.tmp" 2>/dev/null && mv "$SDIR/.c.tmp" "$SDIR/cfst_run.log"
+tail -c 20000 "$TMP/cfst_run.log" > "$TMP/.c.tmp" 2>/dev/null && mv "$TMP/.c.tmp" "$TMP/cfst_run.log"
 
 
 # ---- 3. 下载闸门 + 4a 快筛：每个候选 1 次 x 1MB（只做淘汰门槛，不参与定序） ----
 if ! wait_429_clear "$DL_URL" 1; then
     echo "[$(date '+%m-%d %H:%M:%S')]下载源 429 等待超限，放弃本轮，$RESULT_FILE 保留上次值" >> "$LOG"
-    tail -"$LOG_KEEP_LINES" "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+    tail -"$LOG_KEEP_LINES" "$LOG" > "$LOGTMP" 2>/dev/null && mv "$LOGTMP" "$LOG"
     exit 1
 fi
-FASTTMP="$SDIR/.fast.tmp"
+FASTTMP="$TMP/.fast.tmp"
 : > "$FASTTMP"
-: > "$SDIR/.bytes"   # 流量计数从快筛开始（含快筛 + 精测 + 重试），轮末统计后删除
+: > "$TMP/.bytes"   # 流量计数从快筛开始（含快筛 + 精测 + 重试），轮末统计后删除
 N=0
 # ---- 3a. 快筛候选（两步）----
 # ① 机场白名单 = 硬闸门：候选拆成"白名单内"和"白名单外"两份（各自保持延迟序），
@@ -645,14 +651,14 @@ N=0
 # ② 段筛 + 机场筛（只在白名单内做）：同一段（v4 /24、v6 /48）最多 DIV_SEG_MAX 条、
 #    同机场最多 DIV_COLO_MAX 条，三级放宽（严格 → 段+1/机场+2 → 无条件）先在白名单内凑满——
 #    不会因为"某个机场被上限卡住"就把白名单外的机场放进来
-WLSEL="$SDIR/.fast.wl"
-REST="$SDIR/.fast.rest"
+WLSEL="$TMP/.fast.wl"
+REST="$TMP/.fast.rest"
 # 先无条件清空两份候选文件：awk 的 `print > file` 只在首次写入该文件时截断，
 # 若本轮某一类候选为 0（如白名单内一个都没有），文件会残留上一轮内容，
 # 段筛就会把上一轮的 IP 当成候选
 : > "$WLSEL"
 : > "$REST"
-awk -F, -v are="$ARE" 'NR>1 && $1 ~ are {print $1"|"$5"|"$7"|"$NF}' "$SDIR/.lat.csv" \
+awk -F, -v are="$ARE" 'NR>1 && $1 ~ are {print $1"|"$5"|"$7"|"$NF}' "$TMP/.lat.csv" \
     | awk -F'|' -v allow="$COLO_ALLOW" -v wf="$WLSEL" -v rf="$REST" '
     BEGIN {
         wn = 0
@@ -669,7 +675,7 @@ awk -F, -v are="$ARE" 'NR>1 && $1 ~ are {print $1"|"$5"|"$7"|"$NF}' "$SDIR/.lat.
     END { close(wf); close(rf) }
     '
 
-FAST_SEL="$SDIR/.fast.sel"
+FAST_SEL="$TMP/.fast.sel"
 awk -F"|" -v fam="$FAM" -v sm="$DIV_SEG_MAX" -v cm="$DIV_COLO_MAX" -v tn="$DL_TOPN" "$SEGKEYAWK"'
 {
     if (picked < tn) {
@@ -722,7 +728,7 @@ for entry in $(cat "$FAST_SEL" 2>/dev/null | grep .); do
     # 竖线连接为单个 token（busybox 的 for/命令替换按空白分词，字段内不能有空格）
     echo "$S1I|$lat|$ip|$colo|$port" >> "$FASTTMP"
 done
-rm -f "$SDIR/.lat.csv" "$FAST_SEL"
+rm -f "$TMP/.lat.csv" "$FAST_SEL"
 FCNT=$(grep -c . "$FASTTMP" 2>/dev/null); [ -z "$FCNT" ] && FCNT=0
 
 # ---- 4a-2. 淘汰赛：快筛只做门槛、不参与定序 ----
@@ -751,16 +757,16 @@ mv "$FASTTMP.s" "$FASTTMP" 2>/dev/null; rm -f "$FASTTMP.pass"
 echo "[$(date '+%m-%d %H:%M:%S')]快筛淘汰：$FCNT 个有效样本，中位数 $(awk -v v="$MED" 'BEGIN{printf "%.2f", v/1048576}') MB/s，门槛 $(awk -v v="$FLOOR" 'BEGIN{printf "%.2f", v/1048576}') MB/s → 幸存 $KCNT 个，按延迟定序" >> "$LOG"
 
 # ---- 4b. 精测：按延迟顺位取前 FAST_TOPN 名（多样性已在 3a 候选阶段生效）----
-FSEL="$SDIR/.fast.sel"
+FSEL="$TMP/.fast.sel"
 head -n "$FAST_TOPN" "$FASTTMP" > "$FSEL" 2>/dev/null
 FSELC=$(grep -c . "$FSEL" 2>/dev/null); [ -z "$FSELC" ] && FSELC=0
 echo "[$(date '+%m-%d %H:%M:%S')]快筛完成：$FCNT 个有效样本 → 按延迟顺位取 $FSELC 个进入精测（${DL_RUNS}次x9.1MB）" >> "$LOG"
 if [ "$FSELC" -eq 0 ]; then
     echo "[$(date '+%m-%d %H:%M:%S')]无候选进入精测（快筛全失败），放弃本轮，$RESULT_FILE 保留上次值" >> "$LOG"
-    tail -"$LOG_KEEP_LINES" "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+    tail -"$LOG_KEEP_LINES" "$LOG" > "$LOGTMP" 2>/dev/null && mv "$LOGTMP" "$LOG"
     exit 1
 fi
-RANKED="$SDIR/.ranked.tmp"
+RANKED="$TMP/.ranked.tmp"
 : > "$RANKED"
 M=0
 for entry in $(cat "$FSEL" | grep .); do
@@ -796,7 +802,7 @@ rm -f "$FASTTMP" "$FSEL"
 RCNT0=$(grep -c . "$RANKED" 2>/dev/null); [ -z "$RCNT0" ] && RCNT0=0
 if [ "$RCNT0" -eq 0 ]; then
     echo "[$(date '+%m-%d %H:%M:%S')]精测无任何有效结果，放弃本轮，$RESULT_FILE 保留上次值" >> "$LOG"
-    tail -"$LOG_KEEP_LINES" "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+    tail -"$LOG_KEEP_LINES" "$LOG" > "$LOGTMP" 2>/dev/null && mv "$LOGTMP" "$LOG"
     exit 1
 fi
 
@@ -808,7 +814,7 @@ sort -rn "$RANKED" 2>/dev/null > "$RANKED.s" && mv "$RANKED.s" "$RANKED"
 # 行格式：v4  ip:端口#ip-端口-延迟ms-速度MB/s-地区
 #         v6  [ip]:端口#ip-端口-延迟ms-速度MB/s-地区
 # 端口取该 IP 的测速端口（显式 IP:端口 > 历史端口 > BEST_PORT），不再统一写 BEST_PORT
-TMPOUT="$SDIR/.out.tmp"
+TMPOUT="$TMP/.out.tmp"
 {
     head -$TOPN "$RANKED" | while read sp lat ip colo port; do
         mb=$(awk -v v="$sp" 'BEGIN{printf "%.2f", v/1048576}')
@@ -876,11 +882,11 @@ DUR=$(( $(date +%s) - START_TS ))
 # 上榜机场分布（观测多样性是否生效）：如 "LAX×3 SEA×3 LHR×3 PDX×1 "
 COLO_DIST=$(grep -v '^#' "$DIR/$RESULT_FILE" 2>/dev/null | grep -oE '\-[A-Z]{3}$' | sort | uniq -c | awk '{printf "%s×%s ", substr($2,2), $1}')
 # 本轮下载流量（快筛+精测实际消耗，用于观察每轮成本）
-DLMB=$(awk '{s+=$1} END{printf "%.0f", s/1048576}' "$SDIR/.bytes" 2>/dev/null)
+DLMB=$(awk '{s+=$1} END{printf "%.0f", s/1048576}' "$TMP/.bytes" 2>/dev/null)
 [ -z "$DLMB" ] && DLMB=0
-rm -f "$SDIR/.bytes"
+rm -f "$TMP/.bytes"
 echo "[$(date '+%m-%d %H:%M:%S')]测速完成（耗时 ${DUR}s）：最优 $BESTIP（${BESTCOLO} 延迟 ${BESTLAT}ms 实测 ${BESTMB}MB/s），粗筛幸存 $P1CNT 个，延迟候选 $CNT 个，快筛 $N 个，精测 $M 个，上榜 $RANKCNT 个，下载流量 ${DLMB}MB，机场分布 ${COLO_DIST}" >> "$LOG"
 
 # ---- 6. 日志瘦身 ----
-tail -"$LOG_KEEP_LINES" "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+tail -"$LOG_KEEP_LINES" "$LOG" > "$LOGTMP" 2>/dev/null && mv "$LOGTMP" "$LOG"
 exit 0

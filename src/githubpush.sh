@@ -6,6 +6,8 @@
 #   - 退出码为 0 才上传对应栈的结果；99 = 该栈已被开关关闭
 #   - 不带参数调用时视为两个栈都成功，仅检查结果文件是否存在
 # 上传目标仓库与 token 均从 /data/cfst/config.txt 读取
+# 中间文件（.gh_resp API 响应、.push.md5 / .status.md5 去重标记、.status.txt 本地副本）
+# 统一放在 /data/cfst/tmp/，与 run.sh / run_stack.sh 共用该目录
 # 通道策略：先直连 api.github.com，网络层失败自动改走
 #           config.txt 中 GH_PROXY_PORT 指定的本机代理重试
 # 上传失败只记日志，不影响本地结果
@@ -33,6 +35,10 @@ if [ ! -f "$DIR/config.txt" ] || ! sh -n "$DIR/config.txt" 2>/dev/null; then
 fi
 . "$DIR/config.txt"
 
+# 中间文件统一目录（与 run.sh / run_stack.sh 共用；整目录可删，下一轮自动重建）
+TMP="$DIR/tmp"
+mkdir -p "$TMP"
+
 # 顶级开关：未开启上传时静默跳过
 if [ "$GH_UPLOAD_ENABLE" != "1" ]; then
     echo "[$(date '+%m-%d %H:%M:%S')]GH 上传已关闭（GH_UPLOAD_ENABLE=0），跳过" >> "$LOG"
@@ -50,7 +56,7 @@ GH_RETRY="${GH_RETRY:-3}"
 GH_COMMIT_RETRY="${GH_COMMIT_RETRY:-3}"
 GH_BRANCH="${GH_BRANCH:-main}"
 GH_API="https://api.github.com/repos/$GH_REPO"
-GH_RESP="$DIR/.gh_resp"
+GH_RESP="$DIR/tmp/.gh_resp"
 
 # GitHub API 请求封装：直连 → 代理 为一个回合，整回合失败（传输错误 / 5xx / 429）再重试，
 # 最多 GH_RETRY 个回合（默认 3），回合间隔 3 秒。
@@ -154,7 +160,7 @@ UPNOTE=""
 
 # 合并结果文件（v6 写头部 + v4 追加）
 if { [ "$V6RC" = "0" ] || [ "$V4RC" = "0" ]; } && [ -s "$DIR/$RESULT_FILE" ]; then
-    gh_add_blob "$DIR/$RESULT_FILE" "$RESULT_FILE" "$DIR/.push.md5" best
+    gh_add_blob "$DIR/$RESULT_FILE" "$RESULT_FILE" "$DIR/tmp/.push.md5" best
     case "$?" in
         0) UPNOTE="${UPNOTE}best_ip✓ " ;;
         2) UPNOTE="${UPNOTE}best_ip(内容未变) " ;;
@@ -177,9 +183,9 @@ PB_V4=$(grep -E '池构建' "$DIR/v4/run.log" 2>/dev/null | tail -1 | sed 's/^\[
     echo "v4(rc=${V4RC}): ${ST_V4:-本轮无关键日志}"
     echo "   ${PB_V4:-无池构建记录}"
     echo "gh: $UPNOTE"
-} > "$DIR/.status.txt"
+} > "$DIR/tmp/.status.txt"
 
-gh_add_blob "$DIR/.status.txt" "$STATUS_FILE" "$DIR/.status.md5" status
+gh_add_blob "$DIR/tmp/.status.txt" "$STATUS_FILE" "$DIR/tmp/.status.md5" status
 case "$?" in
     0) UPNOTE="${UPNOTE}status✓" ;;
     2) UPNOTE="${UPNOTE}status(内容未变)" ;;
@@ -262,8 +268,8 @@ done
 
 if [ "$COMMIT_OK" = "1" ]; then
     # 只有确认提交成功后才推进去重标记
-    [ "$UPD_BEST" = "1" ]   && [ -n "$BEST_MD5" ]   && echo "$BEST_MD5"   > "$DIR/.push.md5"
-    [ "$UPD_STATUS" = "1" ] && [ -n "$STATUS_MD5" ] && echo "$STATUS_MD5" > "$DIR/.status.md5"
+    [ "$UPD_BEST" = "1" ]   && [ -n "$BEST_MD5" ]   && echo "$BEST_MD5"   > "$DIR/tmp/.push.md5"
+    [ "$UPD_STATUS" = "1" ] && [ -n "$STATUS_MD5" ] && echo "$STATUS_MD5" > "$DIR/tmp/.status.md5"
     echo "[$(date '+%m-%d %H:%M:%S')]GH 上传成功：1 个 commit（$MSG，包含：${PATHS_UPDATED# }，$GH_VIA）" >> "$LOG"
     for P in $PATHS_UPDATED; do gh_purge "$P"; done
 else

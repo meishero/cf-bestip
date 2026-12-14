@@ -13,9 +13,15 @@
 #   /data/cfst/config.txt      统一配置（开关/参数/token，600 权限）
 #   /data/cfst/githubpush.sh   GitHub 上传独立子脚本
 #   /data/cfst/run_stack.sh    单栈测速脚本（v4/v6 共用的唯一实现，用参数区分）
-#   /data/cfst/v6/             IPv6 数据独立目录（池/锁/日志/history，不含结果文件）
-#   /data/cfst/v4/             IPv4 数据独立目录（同上）
+#   /data/cfst/tmp/            全部运行期中间文件统一目录（保持根目录清爽）：
+#                              tmp/.master.lock 总调度锁、tmp/run.log.tmp 日志截断临时文件、
+#                              tmp/.gh_resp API 响应、tmp/.push.md5 与 tmp/.status.md5 上传去重标记、
+#                              tmp/.status.txt 状态文件本地副本、tmp/v4/ 与 tmp/v6/ 各栈轮内中间文件
+#                              （池 pool.txt/pool.ports、cfst_run.log、.seg.cache 段缓存、锁、轮内临时文件）
+#   /data/cfst/v6/             IPv6 长期数据（run.log 与 history/ 归档）
+#   /data/cfst/v4/             IPv4 长期数据（同上）
 #   /data/cfst/<RESULT_FILE>   两栈合并的结果文件（v6 先写并带头部，v4 追加；每轮开始清空）
+#   【注意】tmp/ 整个目录可随时删除，下一轮自动重建；.push.md5 / .status.md5 删了只会多一次重复上传
 #
 # 【退出码约定】子脚本退出码：0=成功 1=失败 99=该栈被开关关闭（不上传）
 # 【注意】本机 busybox v1.25.1 的 timeout 只支持 -t 秒 语法（GNU 的
@@ -26,6 +32,10 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
 
 DIR=/data/cfst
 cd "$DIR" || exit 1
+
+# 中间文件统一目录（锁/临时文件全在这里，整目录可删，下一轮自动重建）
+TMP="$DIR/tmp"
+mkdir -p "$TMP"
 
 LOG="$DIR/run.log"
 START_TS=$(date +%s)
@@ -47,7 +57,7 @@ LOG_KEEP_LINES=1000
 # 结果文件、随后又因锁让位（exit 0），结果文件就没人重写了（12-07 14:17 实测复现）。
 # 匹配放宽为 basename：绝对路径（cron 的 sh /data/cfst/run.sh）与相对路径
 # （手工 cd /data/cfst && sh run.sh）都要能识别为同一脚本，否则相对路径会误判死锁。
-LOCK="$DIR/.master.lock"
+LOCK="$TMP/.master.lock"
 if [ -f "$LOCK" ]; then
     OLD_PID=$(cat "$LOCK" 2>/dev/null)
     if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null \
@@ -94,5 +104,5 @@ DUR=$(( $(date +%s) - START_TS ))
 echo "[$(date '+%m-%d %H:%M:%S')]总调度完成（耗时 ${DUR}s，v6 退出码 $V6RC / v4 退出码 $V4RC）" >> "$LOG"
 
 # ---- 4. 日志瘦身 ----
-tail -"$LOG_KEEP_LINES" "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+tail -"$LOG_KEEP_LINES" "$LOG" > "$TMP/run.log.tmp" 2>/dev/null && mv "$TMP/run.log.tmp" "$LOG"
 exit 0
