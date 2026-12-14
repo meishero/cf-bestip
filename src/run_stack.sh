@@ -629,7 +629,16 @@ while :; do
     fi
     echo "[$(date '+%m-%d %H:%M:%S')]端点未被限流，开始第 $((ROUND + 1)) 轮重扫" >> "$LOG"
 done
-echo "[$(date '+%m-%d %H:%M:%S')]延迟测速完成（第 $ROUND 轮，两段式 t=1→t=$LAT_TRYS、丢包≤$LAT_LOSS）：粗筛幸存 $P1CNT 个 → 精测延迟 $CNT 个候选（<$SELF_LAT ms），取前 $DL_TOPN 名进入快筛" >> "$LOG"
+# 多端口组时 .lat.csv 的组间顺序是端口号序而非延迟序（组内 cfst 已按延迟升序），
+# 这里按延迟列做全局升序重排，保证 3a 候选挑选（跳超额凑 DL_TOPN）严格按延迟优先级进行。
+# busybox 的 sort -k 静默无效，沿用"字段换位 + sort -n 再换回"的写法
+LAT_SORTED="$TMP/.lat.sorted"
+awk -F, 'NR==1{print;next}{print $5"|"$0}' "$TMP/.lat.csv" 2>/dev/null \
+    | sort -t"|" -n \
+    | awk -F"|" '{sub(/^[^|]*\|/,"");print}' > "$LAT_SORTED" 2>/dev/null \
+    && [ -s "$LAT_SORTED" ] && mv "$LAT_SORTED" "$TMP/.lat.csv"
+rm -f "$LAT_SORTED"
+echo "[$(date '+%m-%d %H:%M:%S')]延迟测速完成（第 $ROUND 轮，两段式 t=1→t=$LAT_TRYS、丢包≤$LAT_LOSS）：粗筛幸存 $P1CNT 个 → 精测延迟 $CNT 个候选（<$SELF_LAT ms），按段≤$DIV_SEG_MAX/机场≤$DIV_COLO_MAX 上限挑 $DL_TOPN 个进入快筛" >> "$LOG"
 rm -f "$TMP/.lat1.csv" "$TMP/.lat1.ports"
 # cfst 进度条用 \r 覆写无换行，两段式会让 cfst_run.log 涨到 ~100KB/轮；只保留最后 20KB
 tail -c 20000 "$TMP/cfst_run.log" > "$TMP/.c.tmp" 2>/dev/null && mv "$TMP/.c.tmp" "$TMP/cfst_run.log"
