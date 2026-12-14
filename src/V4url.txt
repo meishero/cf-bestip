@@ -6,5 +6,4 @@
 # 所有明确的 IP（纯 IP 补 BEST_PORT、IP:端口 用显式端口）与 CIDR 展开的 IP 一起入池；同一 IP 重复时显式端口优先
 # 所有源拉取后合并去重，某个源失败/为空自动跳过；行首 # 为整行注释
 # 段源缓存：仅当本轮解析出 CIDR 段时刷新 .seg.cache；全部源失败时用缓存兜底
-#https://www.baipiao.eu.org/cloudflare/ips-v4
-https://gh-proxy.org/https://raw.githubusercontent.com/meishero/filtercfipforcmliu/refs/heads/main/ip_filter_result_443_JP.txt
+https://www.baipiao.eu.org/cloudflare/ips-v4
